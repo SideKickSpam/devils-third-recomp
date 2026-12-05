@@ -4,6 +4,8 @@
 #include <SDL3/SDL_stdinc.h>
 
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <fstream>
 
@@ -250,8 +252,69 @@ bool CreateShortcuts(bool desktop, bool startMenu, std::string& error)
         CoUninitialize();
     return ok;
 #else
-    (void)desktop, (void)startMenu, (void)error;
-    return true;
+    // Linux: .desktop entries (the freedesktop.org standard every desktop follows) in the applications menu and on the
+    // desktop, starting dt_port with the dt-port icon shipped beside it.
+    const fs::path exe = GameExe();
+    const fs::path icon = exe.parent_path() / "dt-port.png";
+    auto quote = [](const std::string& s) {  // (Exec quoting: backslash before " ` $ \)
+        std::string q = "\"";
+        for (char c : s)
+        {
+            if (c == '"' || c == '`' || c == '$' || c == '\\')
+                q += '\\';
+            q += c;
+        }
+        return q + "\"";
+    };
+    const std::string entry = "[Desktop Entry]\nType=Application\nName=Devil's Third\nComment=Devil's Third (dt-port)\n"
+                              "Exec=" + quote(Utf8(exe)) + "\nPath=" + Utf8(exe.parent_path()) + "\nIcon=" + Utf8(icon) +
+                              "\nTerminal=false\nCategories=Game;ActionGame;\n";
+    auto write = [&](const fs::path& dir) {
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        const fs::path file = dir / "dt-port.desktop";
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out << entry;
+        out.close();
+        if (!out)
+            return false;
+        fs::permissions(file, fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec,
+                        fs::perm_options::add, ec);
+        return true;
+    };
+    bool ok = true;
+    const fs::path home = Env("HOME");
+    fs::path data = Env("XDG_DATA_HOME");
+    if (data.empty() && !home.empty())
+        data = home / ".local" / "share";
+    if (startMenu && (data.empty() || !write(data / "applications")))
+        ok = false, error = "Cannot create the applications menu entry.";
+    if (desktop)
+    {
+        // The desktop folder: xdg-user-dir's answer (localised names), else ~/Desktop.
+        fs::path dir;
+        if (FILE* p = popen("xdg-user-dir DESKTOP 2>/dev/null", "r"))
+        {
+            char buffer[1024] = {};
+            if (fgets(buffer, sizeof(buffer), p))
+            {
+                std::string line = buffer;
+                while (!line.empty() && (line.back() == '\n' || line.back() == '\r'))
+                    line.pop_back();
+                if (!line.empty() && line != Utf8(home))
+                    dir = fs::u8path(line);
+            }
+            pclose(p);
+        }
+        if (dir.empty() && !home.empty())
+            dir = home / "Desktop";
+        if (dir.empty() || !write(dir))
+            ok = false, error = "Cannot create the desktop shortcut.";
+        else  // (GNOME starts desktop files only once trusted)
+            std::system(("gio set " + quote(Utf8(dir / "dt-port.desktop")) + " metadata::trusted true >/dev/null 2>&1")
+                            .c_str());
+    }
+    return ok;
 #endif
 }
 

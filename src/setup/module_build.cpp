@@ -11,6 +11,8 @@
 #if defined(_WIN32)
 #define NOMINMAX
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -47,9 +49,26 @@ fs::path ExeDir()
 
 // The module's compiler flags: the same as the development build's dt_game target (src/runtime/CMakeLists.txt,
 // DT_MODULE_FLAGS), which the ABI hash covers.
+#if defined(_WIN32)
 const char* const ModuleFlags[] = { "/nologo", "/c", "/O2", "/w", "/X", "/Zl", "/GS-", "/GR-", "/EHs-c-", "/std:c++20",
     "/DNDEBUG", "/DDT_MODULE", "/clang:-fno-math-errno", "/clang:-msse4.1", "/clang:-mno-stack-arg-probe",
     "/clang:-mmovbe", "/clang:-mlzcnt", "/clang:-mpopcnt", "/clang:-mbmi", "/clang:-mbmi2" };
+// The bundled tools (tools/), the module's file name and the object files' extension.
+constexpr const char* RecompExe = "dt_recomp.exe";
+constexpr const char* CompilerExe = "llvm/bin/clang-cl.exe";
+constexpr const char* LinkerExe = "llvm/bin/lld-link.exe";
+constexpr const char* ModuleName = "dt_game.dll";
+constexpr const char* ObjectExt = ".obj";
+#else
+const char* const ModuleFlags[] = { "--driver-mode=g++", "-c", "-O2", "-w", "-nostdlibinc", "-fno-exceptions",
+    "-fno-rtti", "-std=c++20", "-DNDEBUG", "-DDT_MODULE", "-fno-math-errno", "-msse4.1", "-mmovbe", "-mlzcnt",
+    "-mpopcnt", "-mbmi", "-mbmi2", "-fPIC", "-fvisibility=hidden", "-fno-stack-protector", "-fno-plt" };
+constexpr const char* RecompExe = "dt_recomp";
+constexpr const char* CompilerExe = "llvm/bin/clang";
+constexpr const char* LinkerExe = "llvm/bin/ld.lld";
+constexpr const char* ModuleName = "dt_game.so";
+constexpr const char* ObjectExt = ".o";
+#endif
 
 std::string Quote(const std::string& s) { return "\"" + s + "\""; }
 
@@ -89,7 +108,7 @@ int Run(const std::string& command, std::string& output)
     CloseHandle(pi.hThread);
     return int(code);
 #else
-    FILE* p = popen((command + " 2>&1").c_str(), "r");
+    FILE* p = popen(("nice -n 10 " + command + " 2>&1").c_str(), "r");  // (below normal priority, as on Windows)
     if (!p)
         return -1;
     char buffer[4096];
@@ -155,6 +174,10 @@ int JobCount()
     MEMORYSTATUSEX m{ sizeof(m) };
     if (GlobalMemoryStatusEx(&m))
         jobs = std::min<int>(jobs, std::max<int>(1, int(m.ullTotalPhys / (1536ull << 20))));
+#else
+    const long pages = sysconf(_SC_PHYS_PAGES), pageSize = sysconf(_SC_PAGE_SIZE);
+    if (pages > 0 && pageSize > 0)
+        jobs = std::min<int>(jobs, std::max<int>(1, int(uint64_t(pages) * uint64_t(pageSize) / (1536ull << 20))));
 #endif
     return std::max(1, jobs);
 }
@@ -171,7 +194,10 @@ BuildPaths DefaultPaths()
     if (const char* local = getenv("LOCALAPPDATA"); local && *local)
         p.data = fs::u8path(local) / "dt-port";
 #else
-    if (const char* home = getenv("HOME"); home && *home)
+    // ($XDG_DATA_HOME/dt-port, as the runtime (game_module.cpp) and SDL's settings folder use)
+    if (const char* xdg = getenv("XDG_DATA_HOME"); xdg && *xdg == '/')
+        p.data = fs::u8path(xdg) / "dt-port";
+    else if (const char* home = getenv("HOME"); home && *home)
         p.data = fs::u8path(home) / ".local" / "share" / "dt-port";
 #endif
     return p;
@@ -180,8 +206,8 @@ BuildPaths DefaultPaths()
 bool CheckTools(const BuildPaths& paths, std::string& error)
 {
     std::error_code ec;
-    for (const char* f : { "dt_recomp.exe", "llvm/bin/clang-cl.exe", "llvm/bin/lld-link.exe", "sdk/ppc_context.h",
-             "sdk/module_abi.h", "sdk/dt_module.cpp", "sdk/hooks.txt" })
+    for (const char* f : { RecompExe, CompilerExe, LinkerExe, "sdk/ppc_context.h", "sdk/module_abi.h", "sdk/dt_module.cpp",
+             "sdk/hooks.txt" })
         if (!fs::exists(paths.tools / fs::u8path(f), ec))
         {
             error = "This copy of dt-port is incomplete: tools/" + std::string(f) +
@@ -216,7 +242,7 @@ bool BuildModule(Dump& dump, const BuildPaths& paths, BuildStatus& status)
     status.step = BuildStep::Recompile;
     {
         std::string output;
-        const std::string cmd = Quote(Utf8(paths.tools / "dt_recomp.exe")) + " " + Quote(Utf8(elfPath)) + " " +
+        const std::string cmd = Quote(Utf8(paths.tools / RecompExe)) + " " + Quote(Utf8(elfPath)) + " " +
                                 Quote(Utf8(generated)) + " --hooks " + Quote(Utf8(paths.tools / "sdk" / "hooks.txt"));
         status.Log("> " + cmd);
         const int code = Run(cmd, output);
@@ -229,11 +255,15 @@ bool BuildModule(Dump& dump, const BuildPaths& paths, BuildStatus& status)
 
     // ---- compile ----
     status.step = BuildStep::Compile;
-    const fs::path clang = paths.tools / "llvm" / "bin" / "clang-cl.exe";
+    const fs::path clang = paths.tools / fs::u8path(CompilerExe);
     std::string flags;
     for (const char* f : ModuleFlags)
         flags += std::string(f) + " ";
+#if defined(_WIN32)
     flags += "/I" + Quote(Utf8(paths.tools / "sdk")) + " /I" + Quote(Utf8(generated)) + " ";
+#else
+    flags += "-I" + Quote(Utf8(paths.tools / "sdk")) + " -I" + Quote(Utf8(generated)) + " ";
+#endif
     // A change of compiler, flags or any header the generated code includes (ppc_context.h, the generated headers)
     // rebuilds everything; otherwise only sources newer than their object (dt_recomp rewrites only changed files).
     // Contents, not dates: a new release's files all have new dates.
@@ -269,7 +299,7 @@ bool BuildModule(Dump& dump, const BuildPaths& paths, BuildStatus& status)
     };
     std::vector<Job> jobs;
     auto addJob = [&](const fs::path& src, bool always) {
-        Job j{ src, obj / (src.stem().string() + ".obj"), fs::file_size(src, ec), true };
+        Job j{ src, obj / (src.stem().string() + ObjectExt), fs::file_size(src, ec), true };
         if (!always && fs::exists(j.object, ec))
             j.needed = fs::last_write_time(j.object, ec) < fs::last_write_time(src, ec);
         jobs.push_back(std::move(j));
@@ -308,8 +338,13 @@ bool BuildModule(Dump& dump, const BuildPaths& paths, BuildStatus& status)
                     continue;
                 const fs::path tmp = j.object.string() + ".tmp";
                 std::string output;
+#if defined(_WIN32)
                 const std::string cmd = Quote(Utf8(clang)) + " " + flags + Quote(Utf8(j.source)) + " /Fo" +
                                         Quote(Utf8(tmp));
+#else
+                const std::string cmd = Quote(Utf8(clang)) + " " + flags + Quote(Utf8(j.source)) + " -o " +
+                                        Quote(Utf8(tmp));
+#endif
                 const int code = Run(cmd, output);
                 if (code != 0)
                 {
@@ -340,19 +375,24 @@ bool BuildModule(Dump& dump, const BuildPaths& paths, BuildStatus& status)
     {
         const fs::path rsp = build / "link.rsp";
         std::ofstream r(rsp, std::ios::binary | std::ios::trunc);
-        const fs::path out = paths.data / "dt_game.dll.new";
+        const fs::path out = paths.data / (std::string(ModuleName) + ".new");
+#if defined(_WIN32)
         r << "/nologo /DLL /NODEFAULTLIB /NOENTRY /NOIMPLIB /MACHINE:X64 /OUT:" << Quote(Utf8(out)) << "\n";
+#else
+        // (as CMake's DT_MODULE_LINK_FLAGS: a shared object with nothing undefined, bound at load)
+        r << "-shared --no-undefined -z defs -z now --gc-sections -o " << Quote(Utf8(out)) << "\n";
+#endif
         for (const Job& j : jobs)
             r << Quote(Utf8(j.object)) << "\n";
         r.close();
         std::string output;
-        const std::string cmd = Quote(Utf8(paths.tools / "llvm" / "bin" / "lld-link.exe")) + " @" + Quote(Utf8(rsp));
+        const std::string cmd = Quote(Utf8(paths.tools / fs::u8path(LinkerExe))) + " @" + Quote(Utf8(rsp));
         status.Log("> " + cmd);
         const int code = Run(cmd, output);
         LogOutput(status, output);
         if (code != 0)
             return Fail(status, "The linker failed (exit code " + std::to_string(code) + "). See the details.");
-        const fs::path dll = paths.data / "dt_game.dll";
+        const fs::path dll = paths.data / ModuleName;
         fs::remove(dll, ec);
         fs::rename(out, dll, ec);
         if (ec)

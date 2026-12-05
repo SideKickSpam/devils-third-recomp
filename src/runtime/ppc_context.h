@@ -4,7 +4,7 @@
 //
 // Three builds use it:
 // - the runtime with the generated code linked in (the default, and Linux);
-// - DT_MODULE: the game module, the generated code built on the player's machine as a DLL (Windows releases): no C or
+// - DT_MODULE: the game module, the generated code built on the player's machine as a DLL or .so (releases): no C or
 //   C++ library at all (only clang's own <stdint.h>/<stddef.h>), and the runtime's functions and data through
 //   DtModuleHost, which the runtime hands over when it loads the module (dt_module_init);
 // - DT_HOST_MODULE: the runtime that loads such a module (game_module.cpp): the generated tables are pointers it gets
@@ -103,7 +103,7 @@ extern const PPCImportMapping PPCImportMappings[];
 extern const PPCDataImport PPCDataImports[];
 #endif
 
-// ---- the game module's interface (Windows releases) ----
+// ---- the game module's interface (releases: dt_game.dll on Windows, dt_game.so on Linux) ----
 // The runtime calls the module's exported dt_module_init with this table and gets the generated tables back. A
 // different DT_MODULE_VERSION on either side refuses the module: the launcher then rebuilds it.
 constexpr uint32_t DT_MODULE_VERSION = 2;
@@ -208,6 +208,7 @@ struct PPCTraceRing
 #define PPC_TLS __thread
 #endif
 #if defined(DT_MODULE)
+#if defined(_WIN32)
 // The runtime's thread-local ring, reached as Windows' implicit TLS does: the thread's TLS array (TEB +0x58), the
 // runtime's slot in it, the variable's offset in the slot.
 PPC_FORCEINLINE PPCTraceRing& ppc_trace_ring_here()
@@ -216,6 +217,16 @@ PPC_FORCEINLINE PPCTraceRing& ppc_trace_ring_here()
     __asm__("movq %%gs:0x58, %0" : "=r"(tls));
     return *reinterpret_cast<PPCTraceRing*>(tls[dt_host.tls_index] + dt_host.ring_offset);
 }
+#else
+// Linux (x86-64): the executable's thread-locals sit at a fixed offset from the thread pointer (%fs:0), the same in
+// every thread (static TLS); ring_offset is that offset (negative, as a 32-bit two's complement).
+PPC_FORCEINLINE PPCTraceRing& ppc_trace_ring_here()
+{
+    char* tp;
+    __asm__("movq %%fs:0, %0" : "=r"(tp));
+    return *reinterpret_cast<PPCTraceRing*>(tp + int32_t(dt_host.ring_offset));
+}
+#endif
 #define ppc_trace_ring (ppc_trace_ring_here())
 #define ppc_trace_all (*dt_host.trace_all)
 inline void ppc_trace_log(uint32_t addr) { dt_host.trace_log(addr); }

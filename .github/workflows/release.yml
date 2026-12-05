@@ -1,6 +1,6 @@
-# Builds the Windows release (dt_port.exe, the setup tool, dt_recomp and the bundled compiler) and, for a version tag,
-# attaches it to a draft GitHub release. The build contains no game code: the setup tool builds the game module on the
-# player's PC from their own copy of the game.
+# Builds the releases (Windows and Linux: dt_port, the setup tool, dt_recomp and the bundled compiler) and, for a version
+# tag, attaches both to one draft GitHub release. The builds contain no game code: the setup tool builds the game module
+# on the player's PC from their own copy of the game.
 name: release
 
 on:
@@ -15,7 +15,9 @@ permissions:
 
 env:
   LLVM_VERSION: 19.1.7
-  LLVM_SHA256: f19ae5bc4823ac69ec01dc2ded503ec80a04ad2208dda1595d1f0413c148ef90
+  LLVM_SHA256: f19ae5bc4823ac69ec01dc2ded503ec80a04ad2208dda1595d1f0413c148ef90          # LLVM-19.1.7-win64.exe
+  LLVM_LINUX_SHA256: 4a5ec53951a584ed36f80240f6fbf8fdd46b4cf6c7ee87cc2d5018dc37caf679    # LLVM-19.1.7-Linux-X64.tar.xz
+  LLVM_SOURCE_SHA256: 82401fea7b79d0078043f7598b835284d6650a75b93e64b6f761ea7b63097501   # llvm-project-19.1.7.src.tar.xz
 
 jobs:
   windows:
@@ -77,22 +79,102 @@ jobs:
           name: windows-x64
           path: ${{ env.ZIP }}
 
-      - name: Draft release (version tags)
-        if: github.ref_type == 'tag'
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create "$env:GITHUB_REF_NAME" "$env:ZIP" --draft --title "dt-port $env:GITHUB_REF_NAME" --notes "Windows x64. Unzip anywhere and run DevilsThirdSetup.exe. You need your own copy of Devil's Third (North America, version 16)."
-
-  # Linux: the recompiler and the setup tool's checks build there; the runtime needs the generated code (there is no
-  # Linux game module yet), so Linux players build from source (BUILDING.md).
+  # Linux: built on Ubuntu 22.04 with LLVM's own clang and libc++ linked in (DT_PORTABLE_LINUX), so the release runs on
+  # distributions from 2022 on (glibc 2.35, the bundled compiler's GCC 12 runtime). The bundled linker is lld built here
+  # from the same LLVM release without libxml2 and ICU (the release tarball's lld needs ICU 74, which few systems have).
   linux:
     if: github.repository == 'SideKickSpam/devils-third-recomp'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - name: Build the recompiler
+
+      - name: Packages (SDL3's X11, Wayland and audio back ends)
         run: |
-          sudo apt-get install -y ninja-build clang
-          cmake -S src/recomp -B build/recomp -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev \
+            libxss-dev libxkbcommon-dev libwayland-dev wayland-protocols libdecor-0-dev libegl1-mesa-dev libdrm-dev \
+            libgbm-dev libdbus-1-dev libudev-dev libasound2-dev libpulse-dev libpipewire-0.3-dev
+
+      - name: LLVM (the compiler the release bundles and builds with)
+        id: llvm
+        uses: actions/cache@v4
+        with:
+          path: llvm
+          key: llvm-linux-${{ env.LLVM_VERSION }}-${{ env.LLVM_LINUX_SHA256 }}-${{ env.LLVM_SOURCE_SHA256 }}-v1
+
+      - name: Download LLVM and build lld
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: |
+          base=https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION
+          curl -sSL -o llvm.tar.xz "$base/LLVM-$LLVM_VERSION-Linux-X64.tar.xz"
+          echo "$LLVM_LINUX_SHA256  llvm.tar.xz" | sha256sum -c -
+          mkdir llvm
+          d=LLVM-$LLVM_VERSION-Linux-X64
+          tar -xJf llvm.tar.xz -C llvm --strip-components=1 $d/bin/clang-19 $d/bin/clang $d/bin/clang++ $d/bin/ld.lld \
+            $d/lib/clang $d/lib/x86_64-unknown-linux-gnu $d/include/c++ $d/include/x86_64-unknown-linux-gnu
+          rm llvm.tar.xz
+          curl -sSL -o src.tar.xz "$base/llvm-project-$LLVM_VERSION.src.tar.xz"
+          echo "$LLVM_SOURCE_SHA256  src.tar.xz" | sha256sum -c -
+          s=llvm-project-$LLVM_VERSION.src
+          tar -xJf src.tar.xz $s/llvm $s/lld $s/cmake $s/libunwind/include
+          rm src.tar.xz
+          cmake -S $s/llvm -B lld-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=$PWD/llvm/bin/clang \
+            -DCMAKE_CXX_COMPILER=$PWD/llvm/bin/clang++ -DLLVM_ENABLE_PROJECTS=lld -DLLVM_TARGETS_TO_BUILD=X86 \
+            -DLLVM_ENABLE_LIBXML2=OFF -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_TERMINFO=OFF \
+            -DLLVM_ENABLE_LIBEDIT=OFF -DLLVM_ENABLE_LIBPFM=OFF -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_STATIC_LINK_CXX_STDLIB=ON
+          cmake --build lld-build --target lld
+          cp lld-build/bin/lld llvm/bin/lld
+          rm -rf lld-build $s
+          ldd llvm/bin/lld
+
+      - name: Build
+        run: |
+          CC=$PWD/llvm/bin/clang; CXX=$PWD/llvm/bin/clang++
+          cmake -S src/recomp -B build/recomp -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=$CC -DCMAKE_CXX_COMPILER=$CXX -DDT_PORTABLE_LINUX=ON
           cmake --build build/recomp
+          mkdir -p build/nogen
+          cmake -S src/runtime -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=$CC -DCMAKE_CXX_COMPILER=$CXX \
+            -DDT_PORTABLE_LINUX=ON -DDT_GAME_MODULE=ON -DDT_GENERATED_DIR=$PWD/build/nogen
+          cmake --build build/release
+          cmake -DBUILD=$PWD/build/release -DRECOMP=$PWD/build/recomp -DLLVM=$PWD/llvm -DOUT=$PWD/dist/dt-port -DSOURCE=$PWD -P src/tools/package_release.cmake
+
+      - name: Check the release (no game code; only system libraries every distribution has)
+        run: |
+          if find dist -regextype egrep -regex '.*/(ppc_recomp\..*|ppc_func_mapping.*|ppc_config\.h|dt_game\.so|.*\.(rpx|elf|wua))' | grep .; then
+            echo "generated or game files in the release"; exit 1; fi
+          if grep -qE 'sub_0[2-4][0-9A-F]{6}' dist/dt-port/dt_port; then echo "dt_port contains recompiled function names"; exit 1; fi
+          for b in dist/dt-port/dt_port dist/dt-port/DevilsThirdSetup dist/dt-port/tools/dt_recomp dist/dt-port/tools/llvm/bin/ld.lld; do
+            echo "== $b"; ldd $b
+            if ldd $b | grep -vE 'linux-vdso|libc\.so|libm\.so|libz\.so|libgcc_s\.so|ld-linux' | grep -q '=>'; then
+              echo "unexpected library in $b"; exit 1; fi
+          done
+          ./dist/dt-port/tools/llvm/bin/clang --version
+          ./dist/dt-port/tools/llvm/bin/ld.lld --version
+
+      - name: Archive
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then name=dt-port-$GITHUB_REF_NAME-linux-x64; else name=dt-port-${GITHUB_SHA:0:8}-linux-x64; fi
+          tar -C dist -czf $name.tar.gz dt-port
+          echo "ARCHIVE=$name.tar.gz" >> $GITHUB_ENV
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: ${{ env.ARCHIVE }}
+
+  # One draft release with both builds, for a version tag (the owner publishes it).
+  release:
+    if: github.repository == 'SideKickSpam/devils-third-recomp' && github.ref_type == 'tag'
+    needs: [windows, linux]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" artifacts/*/* --repo "$GITHUB_REPOSITORY" --draft --title "dt-port $GITHUB_REF_NAME" \
+            --notes "Windows x64: unzip anywhere and run DevilsThirdSetup.exe. Linux x64 (beta): unpack anywhere and run ./DevilsThirdSetup. You need your own copy of Devil's Third (North America, version 16)."

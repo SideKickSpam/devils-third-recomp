@@ -73,8 +73,39 @@ const Fix kFixes[] = {
     { "DevilsThirdGame.DevilsThirdPlayerInput:PlayerInput", 0, "bRunHold" },      // ++ while bRun, up to 255
     { "DevilsThirdGame.DevilsThirdPlayerInput:PlayerInput", 0, "bDodgeHold" },    // ++ while bDodge, up to 255
     { "DevilsThirdGame.DevilsThirdPlayerInput:PlayerInput", 0, "bSprintDelay" },  // -- while above 0
+    { "DevilsThirdGame.DevilsThirdPlayerInput:PlayerInput", 0, "bGuardHold" },    // ++ while bGuard, up to 255 (the watch)
     // Escaping an enemy's throw: 2 counts every tick either stick moved more than 0.05 since the last tick.
     { "DevilsThirdGame.DevilsThirdPlayerPawn:UpdateThrowEscapeCount", 0, "m_ThrowEscapeCount" },
+    // The HUD's incoming-damage marks: each one's m_timer counts down a tick at a time, so at 150 fps they vanished
+    // three times as fast (found by the watch).
+    { "DevilsThirdGame.DevilsThirdGfxMovieHud:UpdateIncomingDamage", 0, "m_timer" },
+    // A melee swing's spark effect: CheckAndStartSparkFx(m_SparkFxCheckCounter) each tick until it starts, the counter
+    // a tick count into the swing (so the spark came early at high rates). Scaled steps are 0 or 1 above 50 fps, so the
+    // counter still passes every value (the watch).
+    { "DevilsThirdGame.DevilsThirdPlayerPawn:UpdateWeaponSparkFx", 0, "m_SparkFxCheckCounter" },
+};
+
+// Sites the watch flags that were reviewed and are not frame-tied: it reports them no more.
+const Fix kReviewed[] = {
+    // Recoil recovery runs in fixed time slices (processUnitTime): amounts follow the slice, not the frame. Recoil
+    // was measured equal at 50 and 132 fps.
+    { "DevilsThirdGame.DevilsThirdCameraBehaviorBattle:ProcessRecoilCancelling", 0x24D },
+    { "DevilsThirdGame.DevilsThirdCameraBehaviorBattle:ProcessRecoilCancelling", 0x3F1 },
+    { "DevilsThirdGame.DevilsThirdCameraBehaviorBattle:ProcessRecoilCancelling", 0x45C },
+    { "DevilsThirdGame.DevilsThirdCameraBehaviorBattle:ProcessRecoilCancelling", 0x785 },
+    // ViewRotation += DeltaRot: turn rates per second were measured equal at 50 and 132 fps.
+    { "Engine.Pawn:ProcessViewRotation", 0x2 },
+    // Turning in place adds AjstMoveRotation's result: the remaining yaw, capped at m_fTurnRotationMax * DeltaTime * 30.
+    { "DevilsThirdGame.DevilsThirdPlayerController:PlayerTurn.PlayerMove", 0x115 },
+    { "DevilsThirdGame.DevilsThirdPlayerController:PlayerTurn.PlayerMove", 0, "MoveRotation" },
+    { "DevilsThirdGame.DevilsThirdPlayerController:PlayerAttacking.PlayerMove", 0, "MoveRotation" },
+    // m_SpecialModeRatio += FClamp(vSpecialDiff, -1.2 * DeltaTime, 0.4 * DeltaTime): a rate limit, the rest snaps.
+    { "DevilsThirdGame.DevilsThirdGfxMovieHud:UpdateSpecialGauge", 0, "m_SpecialModeRatio" },
+    // MissionObjectiveMessageRemainingTime -= DeltaTime.
+    { "DevilsThirdGame.DevilsThirdGfxMovieHudText:ShowNextMissionObjectiveMessage", 0, "MissionObjectiveMessageRemainingTime" },
+    // Sight sway kinematics: YawAccumulation += 0.5 * a * DeltaTime^2 + v * DeltaTime; YawSpeed += a * DeltaTime.
+    { "DevilsThirdGame.DevilsThirdCameraBehaviorBattle:ProcessSightUnstabilization", 0, "YawAccumulation" },
+    { "DevilsThirdGame.DevilsThirdCameraBehaviorBattle:ProcessSightUnstabilization", 0, "YawSpeed" },
 };
 
 struct Site
@@ -92,12 +123,21 @@ struct Site
     uint32_t lastVar = 0, last[3] = {};
     uint64_t lastTick = ~0ull, tickChecks = 0, continuous = 0;
     bool logShots = false;  // D3Weapon.NotifyWeaponFired, under DT_LOG_SHOTS
+    // The watch (diagnostics.frametie_watch): what each call adds against the tick's frame time, until settled.
+    double wn = 0, wDt = 0, wA = 0, wADt = 0, wDt2 = 0, wA2 = 0;
+    uint64_t wTicks = 0, wFirstTick = 0, wLastTick = ~0ull, wRuns = 0;  // runs: stretches of consecutive ticks
+    bool lastChanged = false;  // the last call changed the variable
+    bool settled = false;
+    uint32_t code = 0;  // the first operand's bytecode address
 };
 
 std::unordered_map<uint32_t, Site> gSites;  // by the code address of the first operand
 std::unordered_map<uint32_t, float> gRemainders;  // integer variables under a fix: the fraction not yet added
 bool gProfile = false;
 std::string gProfilePath;
+bool gWatch = false;    // diagnostics.frametie_watch with a cap other than 50: look for frame-tied sites in normal play
+float gDt = BaseTick;   // this tick's frame time
+uint64_t gWatchSettled = 0, gWatchSuspects = 0;
 bool gFixing = false;  // a cap above 50 fps and a fix table
 float gScale = 1;      // this tick's dt / 0.02, at most 1
 thread_local bool tGameThread = false;
@@ -261,6 +301,7 @@ Site* Lookup(uint32_t frame, uint32_t code, Op op)
     s = Site{};
     s.node = node;
     s.op = op;
+    s.code = code;
     if (gScriptOffset < 0)
     {
         gScriptOffset = FindScriptOffset(node, code);
@@ -273,14 +314,135 @@ Site* Lookup(uint32_t frame, uint32_t code, Op op)
         if (f.function && s.function == f.function && (f.variable ? LeftOperandIs(code, f.variable) : f.offset == s.offset))
             s.fix = true;
     s.logShots = s.function == "DevilsThirdGame.D3Weapon:NotifyWeaponFired" && getenv("DT_LOG_SHOTS");
+    for (const Fix& f : kReviewed)
+        if (s.function == f.function && (f.variable ? LeftOperandIs(code, f.variable) : f.offset == s.offset))
+            s.settled = true;  // (the watch skips it)
     if (s.fix)
         dtlog::Important("[frametie] fixing %s +0x%X (%s)\n", s.function.c_str(), s.offset, kOpNames[int(s.op)]);
     DumpScript(node, s.function);
     return &s;
 }
 
+// The watch. At uncapped rates frame times vary (here 2-12 ms), so each site's amounts can be set against them: code
+// that scales by the frame time adds in proportion to it, frame-tied code adds the same whatever it is. A least-squares
+// fit amount = c0 + c1 * dt gives the proportional share p = c1 * mean(dt) / mean(amount) (1: scaled, 0: tied) with
+// its standard error; a site is settled once p is clear either way (or after 20,000 ticks without), and from then on
+// costs nothing. Tied sites whose variable carries over from tick to tick and that run on most ticks of their span
+// are reported in the log (the session log) for review.
+// The properties the left operand names (instance, local or default variables, struct members): for the watch's
+// reports, so a finding says what it changes.
+std::string OperandNames(uint32_t code)
+{
+    std::string names;
+    for (uint32_t i = 0; i < 40; i++)
+    {
+        if (guest::Read32(code + i) != 0)
+            continue;
+        const uint32_t p = guest::Read32(code + i + 4);
+        if (!LooksLikeObject(p))
+            continue;
+        const std::string cls = ue3::ClassName(p);
+        if (cls.find("Property") == std::string::npos)
+            continue;
+        std::string path = ue3::PathName(p);
+        const size_t cut = path.find_last_of(".:");
+        path = cut == std::string::npos ? path : path.substr(cut + 1);
+        if (names.find(path) == std::string::npos)
+            names += (names.empty() ? "" : ".") + path;
+        i += 7;
+    }
+    return names.empty() ? "?" : names;
+}
+
+void Settle(Site* s)
+{
+    s->settled = true;
+    gWatchSettled++;
+}
+
+void Classify(Site* s)
+{
+    if (s->wTicks < 400 || s->tickChecks < 300 || s->wn < 1)
+        return;
+    const double n = s->wn, mDt = s->wDt / n, mA = s->wA / n;
+    const double varDt = std::max(s->wDt2 / n - mDt * mDt, 0.0), varA = std::max(s->wA2 / n - mA * mA, 0.0);
+    const double cov = s->wADt / n - mA * mDt;
+    if (mA <= 1e-12)
+    {
+        if (s->wTicks > 2000)
+            Settle(s);  // nothing added
+        return;
+    }
+    if (varDt <= 0 || std::sqrt(varDt) / mDt < 0.08)
+    {
+        if (s->wTicks > 20000)
+            Settle(s);  // frame times too even to tell (a fixed cap)
+        return;
+    }
+    const double c1 = cov / varDt, p = c1 * mDt / mA;
+    const double resid = std::max(varA - c1 * cov, 0.0), se = std::sqrt(resid / (n * varDt)) * mDt / mA;
+    if (p - 3 * se > 0.5)
+    {
+        Settle(s);  // scaled by the frame time
+        return;
+    }
+    if (p + 3 * se < 0.4)
+    {
+        const double carried = s->tickChecks ? double(s->continuous) / double(s->tickChecks) : 0;
+        // (ticks per run: a counter of how long something lasts runs for many ticks in a row; a one-off event or a
+        // value set now and then does not)
+        const double perRun = double(s->wTicks) / double(std::max<uint64_t>(1, s->wRuns));
+        if (carried >= 0.5 && perRun >= 20 && !(s->fix && gFixing))
+        {
+            gWatchSuspects++;
+            dtlog::Important("[frametie] watch: possibly frame-tied: %s +0x%X (%s %s): the amount does not follow the "
+                             "frame time (share %.2f +- %.2f), the variable carries over %.0f%% of ticks, on %llu ticks in "
+                             "runs of %.0f\n", s->function.c_str(), s->offset, OperandNames(s->code).c_str(),
+                             kOpNames[int(s->op)], p, se, carried * 100, (unsigned long long)s->wTicks, perRun);
+        }
+        Settle(s);
+        return;
+    }
+    if (s->wTicks > 20000)
+        Settle(s);  // unclear
+}
+
+void Watch(Site* s, double value)
+{
+    // DT_FRAMETIE_LOG_SITE=<text> (testing): the first 300 calls of sites whose function contains the text, with the
+    // frame time of the tick, to see what the game's own DeltaTime is against ours.
+    static const char* logSite = getenv("DT_FRAMETIE_LOG_SITE");
+    if (logSite && s->function.find(logSite) != std::string::npos)
+    {
+        static int logged = 0;
+        if (logged++ < 300)
+            dtlog::Important("[frametie] site %s +0x%X tick %llu dt %.5f amount %.6g\n", s->function.c_str(), s->offset,
+                             (unsigned long long)gTotalTicks, gDt, value);
+    }
+    if (!gWatch || s->settled || (s->fix && gFixing))
+        return;
+    const double a = std::fabs(value), dt = gDt;
+    // (hitches and loading frames are left out: the game clamps its own frame time there, and a few such frames
+    // dominated the fit: sites adding exactly the frame time came out at a share of 0.35)
+    if (dt > 0.04 || dt < 0.0005)
+        return;
+    s->wn += 1, s->wDt += dt, s->wA += a, s->wADt += a * dt, s->wDt2 += dt * dt, s->wA2 += a * a;
+    if (s->wLastTick != gTotalTicks)
+    {
+        if (!s->wTicks)
+            s->wFirstTick = gTotalTicks;
+        if (s->wLastTick + 1 != gTotalTicks)
+            s->wRuns++;
+        s->wTicks++;
+        s->wLastTick = gTotalTicks;
+        if (s->wTicks % 200 == 0)
+            Classify(s);
+    }
+}
+
 void Note(Site* s, double value)
 {
+    Watch(s, value);
     if (!gProfile)
         return;
     s->calls++;
@@ -312,9 +474,10 @@ void ReadWords(Op op, uint32_t at, uint32_t out[3])
 
 void CheckContinuity(Site* s, uint32_t var, const uint32_t before[3])
 {
-    if (!gProfile || s->lastTick == gTotalTicks)
+    if ((!gProfile && !(gWatch && !s->settled)) || s->lastTick == gTotalTicks)
         return;
-    if (s->lastTick + 1 == gTotalTicks)
+    // (only after a call that changed the variable: one that stays 0 (an idle input axis) would look carried over)
+    if (s->lastTick + 1 == gTotalTicks && s->lastChanged)
     {
         s->tickChecks++;
         if (s->lastVar == var && memcmp(s->last, before, 4 * Words(s->op)) == 0)
@@ -323,8 +486,9 @@ void CheckContinuity(Site* s, uint32_t var, const uint32_t before[3])
     s->lastTick = gTotalTicks;
 }
 
-void Remember(Site* s, uint32_t var, const uint32_t after[3])
+void Remember(Site* s, uint32_t var, const uint32_t before[3], const uint32_t after[3])
 {
+    s->lastChanged = memcmp(before, after, 4 * Words(s->op)) != 0;
     s->lastVar = var;
     memcpy(s->last, after, 4 * Words(s->op));
 }
@@ -370,20 +534,20 @@ PPC_FUNC(Operator)
         Site* site = Lookup(frame, guest::Read32(frame + FrameCode), op);
         if (site->logShots)
             LogShot(guest::Read32(frame + FrameObject));
-        if (!gProfile && !(gFixing && site->fix))
+        if (!gProfile && !(gFixing && site->fix) && !(gWatch && !site->settled))
         {
             hooks::Original(addr)(ctx, base);
             return;
         }
     }
-    if (!tGameThread || (!gProfile && !gFixing))
+    if (!tGameThread || (!gProfile && !gFixing && !gWatch))
     {
         hooks::Original(addr)(ctx, base);
         return;
     }
     const uint32_t code = guest::Read32(frame + FrameCode);
     Site* site = Lookup(frame, code, op);
-    if (!gProfile && !site->fix)
+    if (!gProfile && !(gFixing && site->fix) && !(gWatch && !site->settled))
     {
         hooks::Original(addr)(ctx, base);  // unchanged: the game's own native
         return;
@@ -408,7 +572,7 @@ PPC_FUNC(Operator)
         SetF(result, a + alpha * (b - a));
         const uint32_t before[3] = { guest::Read32(tempA) }, after[3] = { guest::Read32(result) };
         CheckContinuity(site, 1, before);
-        Remember(site, 1, after);
+        Remember(site, 1, before, after);
     }
     else
     {
@@ -518,7 +682,7 @@ PPC_FUNC(Operator)
             }
         }
         ReadWords(op, var, after);
-        Remember(site, var, after);
+        Remember(site, var, before, after);
     }
     guest::Write32(frame + FrameCode, guest::Read32(frame + FrameCode) + 1);  // P_FINISH: EX_EndFunctionParms
     ctx.r[1].u32 = sp;
@@ -584,17 +748,33 @@ DT_HOOK(NpScene_simulate, PhysSimulate, "NpScene::simulate");
 template <uint32_t addr, Op op>
 PPC_FUNC(Random)
 {
-    if (gProfile && tGameThread)
+    if ((gProfile || gWatch) && tGameThread)
     {
         const uint32_t frame = ctx.r[4].u32;
         Site* site = Lookup(frame, guest::Read32(frame + FrameCode), op);
-        site->calls++;
-        site->sum += 1, site->sumAbs += 1;
-        if (site->lastTick + 1 == gTotalTicks)
-            site->tickChecks++, site->continuous++;  // (consecutive ticks: a roll made every tick)
-        else if (site->lastTick != gTotalTicks)
-            site->tickChecks++;
-        site->lastTick = gTotalTicks;
+        if (gProfile || !site->settled)
+        {
+            site->calls++;
+            site->sum += 1, site->sumAbs += 1;
+            if (site->lastTick + 1 == gTotalTicks)
+                site->tickChecks++, site->continuous++;  // (consecutive ticks: a roll made every tick)
+            else if (site->lastTick != gTotalTicks)
+                site->tickChecks++;
+            site->lastTick = gTotalTicks;
+            // The watch: a roll made on (nearly) every tick for a long stretch succeeds more often per second at higher
+            // frame rates.
+            if (gWatch && !site->settled && site->tickChecks >= 1500)
+            {
+                const double every = double(site->continuous) / double(site->tickChecks);
+                if (every > 0.9)
+                {
+                    gWatchSuspects++;
+                    dtlog::Important("[frametie] watch: possibly frame-tied: %s +0x%X (%s): a random roll on %.0f%% of "
+                                     "ticks\n", site->function.c_str(), site->offset, kOpNames[int(op)], every * 100);
+                }
+                Settle(site);
+            }
+        }
     }
     hooks::Original(addr)(ctx, base);
 }
@@ -693,6 +873,10 @@ void Tick(float deltaSeconds)
         if (fixing != gFixing)
             dtlog::Important("[frametie] fixes %s (fps cap %d)\n", fixing ? "on" : "off", gCap);
         gFixing = fixing;
+        const bool watch = gCap != 50 && settings::GetBool("diagnostics.frametie_watch", true);
+        if (watch != gWatch)
+            dtlog::Important("[frametie] watch %s\n", watch ? "on: looking for frame-tied script in play" : "off");
+        gWatch = watch;
     }
     if (gSwitchAtTimed >= 0 && host::input::TimedSeconds() >= 0)
     {
@@ -714,6 +898,18 @@ void Tick(float deltaSeconds)
         }
     tGameThread = true;
     gScale = std::clamp(deltaSeconds / BaseTick, 0.0f, 1.0f);
+    gDt = deltaSeconds;
+    if (gWatch)
+    {
+        static auto lastSummary = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastSummary > std::chrono::minutes(5))
+        {
+            lastSummary = now;
+            dtlog::Important("[frametie] watch: %zu script sites seen, %llu settled, %llu possibly frame-tied\n",
+                             gSites.size(), (unsigned long long)gWatchSettled, (unsigned long long)gWatchSuspects);
+        }
+    }
     gTicks++;
     gTotalTicks++;
     gSeconds += deltaSeconds;

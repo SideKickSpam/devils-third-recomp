@@ -13,6 +13,15 @@ project(dt_port C CXX)
 
 # Windows: the C and C++ runtime linked in, so the release runs on PCs without the Visual C++ redistributable.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+# Linux releases (DT_PORTABLE_LINUX, with LLVM's clang): libc++ and the compiler runtime linked in, so the binaries need
+# only the C library (glibc 2.34+, 2022's distributions) and the desktop libraries SDL loads itself.
+option(DT_PORTABLE_LINUX "Link libc++ and the compiler runtime statically (Linux releases)" OFF)
+if(DT_PORTABLE_LINUX AND NOT WIN32)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-stdlib=libc++>)
+    add_link_options(-stdlib=libc++ -nostdlib++ -static-libgcc)
+    # (at the end of every link, as a group: libc++ and libc++abi need each other)
+    set(CMAKE_CXX_STANDARD_LIBRARIES "-Wl,--start-group -l:libc++.a -l:libc++abi.a -Wl,--end-group -lpthread -ldl -lm")
+endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
@@ -39,10 +48,10 @@ if(NOT DT_TRACE_RING)
     add_compile_definitions(PPC_NO_TRACE_RING)
 endif()
 get_filename_component(DT_GENERATED_DIR "${DT_GENERATED_DIR}" ABSOLUTE)
-# The game module (Windows releases): the generated code as dt_game.dll, built on the player's machine by the setup
+# The game module (releases): the generated code as dt_game.dll (dt_game.so on Linux), built on the player's machine by the setup
 # tool; dt_port.exe then contains no game code. Without recompiler output (CI, releases) only the runtime and the setup
 # tool are built; with it (development) dt_game.dll is built too, as the setup tool builds it.
-option(DT_GAME_MODULE "Load the generated code from the game module dt_game.dll, as releases do (Windows)" OFF)
+option(DT_GAME_MODULE "Load the generated code from the game module dt_game.dll/.so, as releases do" OFF)
 set(DT_HAVE_GENERATED OFF)
 if(EXISTS "${DT_GENERATED_DIR}/ppc_config.h")
     set(DT_HAVE_GENERATED ON)
@@ -174,14 +183,27 @@ else()
 endif()
 
 # ---- recompiled game code ----
-if(DT_GAME_MODULE AND NOT DT_MSVC_DRIVER)
-    message(FATAL_ERROR "DT_GAME_MODULE needs clang-cl (Windows)")
+if(DT_GAME_MODULE AND NOT DT_MSVC_DRIVER AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    message(FATAL_ERROR "DT_GAME_MODULE needs clang (clang-cl on Windows, clang++ on Linux)")
 endif()
 # The module's ABI: a hash of everything the module's code depends on (the recompiler, the hook list, ppc_context.h,
 # the module's own source and its build flags), compiled into both dt_port.exe and dt_game.dll. The runtime loads only
 # a module with its own ABI; otherwise the setup tool rebuilds it (a dt-port update).
-set(DT_MODULE_FLAGS /O2 /w /X /Zl /GS- /GR- /EHs-c- /clang:-fno-math-errno /clang:-msse4.1 /clang:-mno-stack-arg-probe
-    /clang:-mmovbe /clang:-mlzcnt /clang:-mpopcnt /clang:-mbmi /clang:-mbmi2)
+if(DT_MSVC_DRIVER)
+    set(DT_MODULE_FLAGS /O2 /w /X /Zl /GS- /GR- /EHs-c- /clang:-fno-math-errno /clang:-msse4.1 /clang:-mno-stack-arg-probe
+        /clang:-mmovbe /clang:-mlzcnt /clang:-mpopcnt /clang:-mbmi /clang:-mbmi2)
+else()
+    # Linux: the same, GNU style: no system headers (clang's own stddef.h/stdint.h only), position-independent for a
+    # shared object, only dt_module_init exported (module/dt_module.cpp), no stack protector (it needs the C library).
+    set(DT_MODULE_FLAGS -O2 -w -nostdlibinc -fno-exceptions -fno-rtti -fno-math-errno -msse4.1 -mmovbe -mlzcnt -mpopcnt
+        -mbmi -mbmi2 -fPIC -fvisibility=hidden -fno-stack-protector -fno-plt)
+endif()
+# (what the setup tool links with: setup/module_build.cpp holds the same lists)
+if(DT_MSVC_DRIVER)
+    set(DT_MODULE_LINK_FLAGS /NODEFAULTLIB /NOENTRY)
+else()
+    set(DT_MODULE_LINK_FLAGS -nostdlib -fuse-ld=lld -Wl,--no-undefined -Wl,-z,defs -Wl,-z,now -Wl,--gc-sections)
+endif()
 file(GLOB DT_MODULE_ABI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../recomp/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../recomp/*.h" "${CMAKE_CURRENT_SOURCE_DIR}/../recomp/hooks.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/ppc_context.h" "${CMAKE_CURRENT_SOURCE_DIR}/module/dt_module.cpp")
@@ -209,7 +231,8 @@ if(DT_GAME_MODULE AND DT_HAVE_GENERATED)
         "${CMAKE_CURRENT_BINARY_DIR}/generated_include")
     target_compile_definitions(dt_game PRIVATE DT_MODULE)
     target_compile_options(dt_game PRIVATE ${DT_MODULE_FLAGS})
-    target_link_options(dt_game PRIVATE /NODEFAULTLIB /NOENTRY)
+    target_link_options(dt_game PRIVATE ${DT_MODULE_LINK_FLAGS})
+    set_target_properties(dt_game PROPERTIES PREFIX "")  # (dt_game.so, as the setup tool names it)
     add_dependencies(dt_game dt_module_abi)
 endif()
 

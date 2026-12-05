@@ -98,8 +98,9 @@ The script finds Visual Studio itself and does four things:
 
 ### The release build (game module)
 
-Releases do not contain the generated code. With `-DDT_GAME_MODULE=ON`, `dt_port.exe` loads it from `dt_game.dll`,
-which the setup tool builds on the player's PC with a bundled clang-cl and lld-link.
+Releases do not contain the generated code. With `-DDT_GAME_MODULE=ON`, `dt_port` loads it from `dt_game.dll`
+(`dt_game.so` on Linux), which the setup tool builds on the player's PC with a bundled compiler and linker (clang-cl and
+lld-link on Windows, clang and ld.lld on Linux).
 
 - **The module is freestanding:** no C or C++ library, no system headers, and it imports nothing.
 - **The runtime hands it its functions and data** through `DtModuleHost` (see `ppc_context.h`).
@@ -115,8 +116,26 @@ cmake -DBUILD=%CD%\build\release -DRECOMP=%CD%\build\recomp -DLLVM=<LLVM folder>
       -DSOURCE=%CD% -P src\tools\package_release.cmake
 ```
 
-`.github/workflows/release.yml` does the same with LLVM 19.1.7. For a `v*` tag, it attaches the zip to a draft
-release.
+On Linux, a release is built with LLVM's own clang and its libc++ linked in (`-DDT_PORTABLE_LINUX=ON`), so the
+binaries need only glibc 2.35 or newer and the desktop libraries SDL loads itself. Build it on an older distribution
+(Ubuntu 22.04) so it runs on newer ones:
+
+```sh
+LLVM=<LLVM 19 for Linux, with libc++>   # e.g. LLVM-19.1.7-Linux-X64 from the LLVM releases
+cmake -S src/recomp -B build/recomp -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=$LLVM/bin/clang \
+      -DCMAKE_CXX_COMPILER=$LLVM/bin/clang++ -DDT_PORTABLE_LINUX=ON && cmake --build build/recomp
+cmake -S src/runtime -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=$LLVM/bin/clang \
+      -DCMAKE_CXX_COMPILER=$LLVM/bin/clang++ -DDT_PORTABLE_LINUX=ON -DDT_GAME_MODULE=ON -DDT_GENERATED_DIR=$PWD/build/nogen
+cmake --build build/release
+cmake -DBUILD=$PWD/build/release -DRECOMP=$PWD/build/recomp -DLLVM=$LLVM -DOUT=$PWD/build/dist -DSOURCE=$PWD \
+      -P src/tools/package_release.cmake
+```
+
+The LLVM release's own `lld` needs ICU 74 and libxml2, which few systems have; the release ships an `lld` built from
+the same LLVM source without them (see the workflow for the CMake options).
+
+`.github/workflows/release.yml` builds both with LLVM 19.1.7 (Linux on Ubuntu 22.04). For a `v*` tag, it attaches the
+Windows zip and the Linux archive to one draft release.
 
 The setup tool has a command line for testing:
 - `--check PATH` checks a dump;

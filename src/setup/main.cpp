@@ -1,5 +1,5 @@
 // DevilsThirdSetup: the player points it at their copy of Devil's Third (a .wua archive or an extracted folder); it
-// checks the copy, extracts it if needed, builds the game module (dt_game.dll) from it with the bundled tools, imports a
+// checks the copy, extracts it if needed, builds the game module (dt_game.dll, dt_game.so on Linux) from it with the bundled tools, imports a
 // save if wanted, and makes shortcuts. With --rebuild (started by dt_port.exe after a dt-port update) it rebuilds the
 // module from the installed copy and starts the game.
 //
@@ -31,6 +31,14 @@
 
 namespace fs = std::filesystem;
 using namespace setup;
+
+#if defined(_WIN32)
+constexpr const char* ModuleFile = "dt_game.dll";
+constexpr const char* MenuShortcutLabel = "Start menu shortcut";
+#else
+constexpr const char* ModuleFile = "dt_game.so";
+constexpr const char* MenuShortcutLabel = "Applications menu entry";
+#endif
 using Clock = std::chrono::steady_clock;
 
 namespace
@@ -199,7 +207,7 @@ int CommandLine(int argc, char** argv)
     }
     if (job.phase == 4)
         return printf("failed: %s\n", job.error.c_str()), 1;
-    printf("done: %s\n", Utf8(job.paths.data / "dt_game.dll").c_str());
+    printf("done: %s\n", Utf8(job.paths.data / ModuleFile).c_str());
     return 0;
 }
 
@@ -396,7 +404,7 @@ struct App
         const fs::path dataDir = DefaultPaths().data;
         const fs::path installed = InstalledGameDir(dataDir);
         std::error_code ec;
-        const bool ready = !installed.empty() && fs::exists(dataDir / "dt_game.dll", ec);
+        const bool ready = !installed.empty() && fs::exists(dataDir / ModuleFile, ec);
         Heading("Set up Devil's Third");
         ImGui::TextWrapped("dt-port runs the Wii U version of Devil's Third natively on your PC. It needs your own copy "
                            "of the game: the North American release with its last update (version 16), as a .wua file "
@@ -503,7 +511,10 @@ struct App
         for (size_t i = 0; i < saves.size(); i++)
         {
             char when[64] = "";
-            const auto sys = std::chrono::clock_cast<std::chrono::system_clock>(saves[i].time);
+            // (file time to wall time through the two clocks' "now": clock_cast is missing from libc++ 19)
+            const auto sys = std::chrono::system_clock::now() +
+                             std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                                 saves[i].time - fs::file_time_type::clock::now());
             const std::time_t t = std::chrono::system_clock::to_time_t(sys);
             std::strftime(when, sizeof(when), "%Y-%m-%d %H:%M", std::localtime(&t));
             const std::string label = "Import the save from " + saves[i].label + "  (" + when + ")";
@@ -632,7 +643,7 @@ struct App
             ImGui::TextColored(C.amber, "%s", job->warning.c_str());
         ImGui::Spacing();
         ImGui::Checkbox("Desktop shortcut", &desktop);
-        ImGui::Checkbox("Start menu shortcut", &startMenu);
+        ImGui::Checkbox(MenuShortcutLabel, &startMenu);
         ImGui::Spacing();
         ImGui::TextColored(C.dim, "%s", "When dt-port is updated, the game rebuilds itself the first time you start it.");
         const int b = Footer({ { "Close", false }, { "Play", true } });

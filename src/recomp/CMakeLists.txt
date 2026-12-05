@@ -3,6 +3,15 @@ project(dt_recomp C CXX)
 
 # Windows: the C and C++ runtime linked in, so the release runs on PCs without the Visual C++ redistributable.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+# Linux releases (DT_PORTABLE_LINUX, with LLVM's clang): libc++ and the compiler runtime linked in, so the binaries need
+# only the C library (glibc 2.34+, 2022's distributions) and the desktop libraries SDL loads itself.
+option(DT_PORTABLE_LINUX "Link libc++ and the compiler runtime statically (Linux releases)" OFF)
+if(DT_PORTABLE_LINUX AND NOT WIN32)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-stdlib=libc++>)
+    add_link_options(-stdlib=libc++ -nostdlib++ -static-libgcc)
+    # (at the end of every link, as a group: libc++ and libc++abi need each other)
+    set(CMAKE_CXX_STANDARD_LIBRARIES "-Wl,--start-group -l:libc++.a -l:libc++abi.a -Wl,--end-group -lpthread -ldl -lm")
+endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)

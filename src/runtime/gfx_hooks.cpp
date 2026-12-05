@@ -1411,6 +1411,21 @@ void ExtendMissionWeapons(uint32_t menu, const char* arrayName, const std::vecto
     }
     dtlog::Important("[weapons] %s: %u entries, %zu added%s%s%s\n", arrayName, count, added, sort ? ", sorted" : "",
         missing.empty() ? "" : "; not in the game's enums:", missing.c_str());
+    if (getenv("DT_LOG_WEAPON"))  // (testing: the list in menu order, for scripted loadouts)
+    {
+        std::map<int, std::string> nameOf;
+        for (const auto& [codeName, rank] : Weapons().rank)
+            if (const int v = EnumValue(l.codeEnum, codeName); v >= 0)
+                nameOf[v] = codeName;
+        std::string list;
+        for (size_t i = 0; i < entries.size(); i++)
+        {
+            const int code = entries[i][l.codeOffset];
+            list += " " + std::to_string(i) + ":" + (nameOf.count(code) ? nameOf[code] : std::to_string(code)) + "/" +
+                    std::to_string(entries[i][l.underOffset]);
+        }
+        dtlog::Important("[weapons] %s order:%s\n", arrayName, list.c_str());
+    }
 }
 
 // DT_LOG_WEAPON (testing): logs the weapon the player holds whenever it changes, with its ammo (AmmoCount).
@@ -1550,10 +1565,12 @@ void DumpGameplayTick(uint32_t engine)
 }
 
 // X-gear weapons in a Score Attack loadout: the game creates the MGL and the Verutum from the loadout but not always
-// the M202A1, the M214 or the M295 IACW, and the weapon table names the Machete's class for the chainsaw. Once per
-// mission, after the game has given the loadout (D3PRISingleplayScoreAttack.InitialPrimary/SecondaryRangeWeaponClass), a
-// range weapon the player lacks is created with Pawn.CreateInventory (the chainsaw as DevilsThirdMeleeWeapon_ChainSaw).
-// As with the game's own X-gear, a checkpoint reload does not bring it back.
+// the M202A1, the M214 or the M295 IACW, and the weapon table names the Machete's class for the chainsaw. Once, after
+// the game has given a loadout just confirmed in the menu (gConfirmedBits: only the slots that held X-gear), a weapon of
+// those slots the player lacks is created with Pawn.CreateInventory (the chainsaw as DevilsThirdMeleeWeapon_ChainSaw).
+// The confirmation is then used up, so as with the game's own X-gear a checkpoint reload or a resumed save does not
+// bring it back. (It used to act on every level load for every slot: a mission resumed from a save got its starting
+// weapons back in place of the ones the player had switched to.)
 void GrantXGearTick(uint32_t engine)
 {
     static const bool on = settings::GetBool("gameplay.extra_weapons", true);
@@ -1586,14 +1603,19 @@ void GrantXGearTick(uint32_t engine)
         return false;
     };
     const uint32_t classClass = guest::Read32(guest::Read32(pawn + 0x34) + 0x34);  // Core.Class
-    for (const char* slot : { "InitialPrimaryRangeWeaponClass", "InitialSecondaryRangeWeaponClass", "InitialMeleeWeaponClass" })
+    const uint32_t confirmed = gConfirmedBits.exchange(0);  // (used up: later loads of the level grant nothing)
+    const char* const slots[] = { "InitialPrimaryRangeWeaponClass", "InitialSecondaryRangeWeaponClass", "InitialMeleeWeaponClass" };
+    for (int index = 0; index < 3; index++)
     {
+        const char* slot = slots[index];
+        if (!(confirmed & (1u << index)))
+            continue;  // not X-gear, or no loadout confirmed in this session: the game's own weapons stand
         uint32_t cls = ue3::GetObject(pri, slot).value_or(0);
         if (!cls)
             continue;
         std::string name = ue3::PathName(cls);
         // The chainsaw's entry gives the Machete (the weapon table names its class): the confirmed Melee was the chainsaw.
-        const bool chainsaw = std::string(slot) == "InitialMeleeWeaponClass" && (gConfirmedBits & 4) &&
+        const bool chainsaw = index == 2 &&
             name.find("MeleeWeapon_Machete") != std::string::npos;
         if (chainsaw)
         {

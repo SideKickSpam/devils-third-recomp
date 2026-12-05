@@ -13,11 +13,14 @@ builds the game for your PC from that copy, on your PC.
 
 ## Quick start
 
+dt-port runs on **Windows** and on **Linux (beta)**.
+
 **You need:**
 
-- Windows 10 or 11 (64-bit).
+- Windows 10 or 11 (64-bit), or a 64-bit Linux distribution from 2022 or newer (for example Ubuntu 22.04, Debian 12,
+  Fedora 36, Arch or SteamOS) with a desktop (X11 or Wayland).
 - A graphics card with Vulkan 1.3 drivers (any NVIDIA GTX 900 series or AMD RX 400 series or newer, or a recent Intel
-  GPU).
+  GPU). On Linux: Mesa 22 or newer, or NVIDIA's own driver.
 - A CPU from 2013 or later (Intel Haswell, AMD Ryzen or newer).
 - About 2 GB of free disk space, plus 14 GB if the game has to be extracted from a `.wua` file.
 - **Your own copy of Devil's Third: the North American release with its last update (version 16).** Either:
@@ -28,18 +31,22 @@ builds the game for your PC from that copy, on your PC.
 
 **Then:**
 
-1. Download the latest `dt-port-…-windows-x64.zip` from [Releases](../../releases) and unzip it anywhere.
-2. Run `DevilsThirdSetup.exe` and choose your `.wua` file or game folder. You can also drop it on the window.
+1. Download the latest release from [Releases](../../releases) and unpack it anywhere:
+   - Windows: `dt-port-…-windows-x64.zip`;
+   - Linux: `dt-port-…-linux-x64.tar.gz` (`tar -xzf dt-port-…-linux-x64.tar.gz`).
+2. Run `DevilsThirdSetup.exe` (Linux: `./DevilsThirdSetup` in the `dt-port` folder) and choose your `.wua` file or game
+   folder. You can also drop it on the window.
 3. The setup checks your copy (title, region, version and a checksum of the game's program), then builds the game.
    Building takes a few minutes and needs no internet connection.
 4. You can import your progress from Cemu, which the setup finds by itself, or from any save folder.
-5. Press **Play**. Next time, start the game from the shortcut, or run `dt_port.exe`.
+5. Press **Play**. Next time, start the game from the shortcut (Linux: the applications menu or the desktop), or run
+   `dt_port.exe` (Linux: `./dt_port`).
 
 When you install a new version of dt-port, the game rebuilds itself the first time you start it (usually within
 seconds). Your settings, saves and shader cache are kept.
 
-**Where things are kept:** settings and saves in `%APPDATA%\dt-port`; the built game and the shader cache in
-`%LOCALAPPDATA%\dt-port`.
+**Where things are kept:** on Windows, settings and saves in `%APPDATA%\dt-port`, the built game and the shader cache
+in `%LOCALAPPDATA%\dt-port`; on Linux, all of it in `~/.local/share/dt-port` (or `$XDG_DATA_HOME/dt-port`).
 
 ## Features
 
@@ -70,11 +77,14 @@ seconds). Your settings, saves and shader cache are kept.
 - Very busy areas may drop below the frame rate you chose on slower CPUs. The game's own rendering thread is the
   limit there.
 - Button names in the game's text are rewritten for your controller or keyboard in **English only**.
+- **Linux is a beta.** Its setup builds the game and the game starts and reaches the menus, but it has not yet been
+  played through on real Linux machines. Reports are very welcome.
 - A rare crash at the start of a movie has been seen once. If it happens to you, please report it with the session
   log (see below).
 
-**Reporting a problem:** please open an issue and attach the newest log from `%APPDATA%\dt-port\sessions\`.
-F12 saves a screenshot (to `%APPDATA%\dt-port\screenshots\`) and records where you are standing, which helps a lot.
+**Reporting a problem:** please open an issue and attach the newest log from `%APPDATA%\dt-port\sessions\` (Linux:
+`~/.local/share/dt-port/sessions/`). F12 saves a screenshot (to the `screenshots` folder beside it) and records where
+you are standing, which helps a lot.
 
 ## Roadmap
 
@@ -87,7 +97,6 @@ These are ideas, not promises.
 - **DLSS, or other upscalers.** DLSS needs motion vectors and camera jitter from the game's renderer, which this
   2015 Unreal Engine 3 game doesn't produce. Adding them is research, not a setting. A simpler spatial upscaler (such
   as FSR 1) is more realistic.
-- A Linux release (today Linux needs a build from source, see [BUILDING.md](BUILDING.md)).
 
 ## Building from source
 

@@ -278,3 +278,25 @@ Results at 50 against 104-132 fps:
 - **Physics**: UE3 gives PhysX each frame's time in equal fixed sub-steps of at most 0.01 s (`setTiming`, logged as
   `[physics]`); the simulated time equals wall time at every rate.
 - **AI**: `AD3AI::UpdatePawnRotation`'s only constant is a 0.033 s lead on the target's velocity (a time, not a step).
+
+The watch (2026-11-25): `diagnostics.frametie_watch` runs the same hooks in normal play at any cap but 50 and fits each
+site's amount against the frame time (frame times vary uncapped: correct code adds in proportion, tied code the same
+amount), reporting carried-over accumulators in long runs to the session log. With the fixes off it found the run/dodge
+hold counters by itself. It also found the HUD's incoming-damage marks (`DevilsThirdGfxMovieHud.UpdateIncomingDamage`,
+`m_timer--` per tick: gone three times as fast at 150 fps; fixed). Reviewed as fine: the recoil recovery's fixed time
+slices, `Pawn.ProcessViewRotation` (turn rates measured equal), turning in place (`AjstMoveRotation` caps the turn at
+`m_fTurnRotationMax * DeltaTime * 30`).
+
+First watched play session (missions 1-3, 2026-11-25): found `bGuardHold` (the guard button's hold counter, the same
+pattern as run and dodge; fixed). The first version's fit was skewed by hitch frames (the game clamps its own frame time
+there): sites that add exactly the frame time came out at a share of 0.35; frames over 40 ms are now left out, and
+reports name the left operand. Reviewed as fine: the special gauge (a frame-time rate limit), the objective message
+timer, the sight sway's kinematics. Open, for the next sessions: the FGM-148 missile's spin (`DevilsThirdProj_RL_FGM148.Tick`,
+`vRot.Pitch +=`), the attack homing turn (`PlayerAttacking.PlayerMove`), the sight sway's per-tick refresh roll.
+Second and third watched sessions (rest of mission 3, 2026-11-26): found the melee swing's spark counter
+(`DevilsThirdPlayerPawn.UpdateWeaponSparkFx`: `CheckAndStartSparkFx(m_SparkFxCheckCounter)` then `m_SparkFxCheckCounter++`
+each tick until the spark starts; fixed). Reviewed: `MoveRotation.Yaw +=` in `PlayerAttacking.PlayerMove` and
+`PlayerTurn.PlayerMove` (AjstMoveRotation's capped turn). Open: `ProcessSightUnstabilization +0xE36`, the sight sway's yaw
+refresh (`yawRefleshRemainingTime = YawRefleshCycle * (FRand() + 0.5)`) rolled on 94-99% of ticks in some camera mode
+(the pitch refresh rolls of the same function run about 0.8 a second at both rates); if the cycle is near zero there,
+the sway is re-pushed every tick and averages out to slightly less sway at high rates.
