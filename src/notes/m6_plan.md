@@ -296,7 +296,8 @@ timer, the sight sway's kinematics. Open, for the next sessions: the FGM-148 mis
 Second and third watched sessions (rest of mission 3, 2026-11-26): found the melee swing's spark counter
 (`DevilsThirdPlayerPawn.UpdateWeaponSparkFx`: `CheckAndStartSparkFx(m_SparkFxCheckCounter)` then `m_SparkFxCheckCounter++`
 each tick until the spark starts; fixed). Reviewed: `MoveRotation.Yaw +=` in `PlayerAttacking.PlayerMove` and
-`PlayerTurn.PlayerMove` (AjstMoveRotation's capped turn). Open: `ProcessSightUnstabilization +0xE36`, the sight sway's yaw
-refresh (`yawRefleshRemainingTime = YawRefleshCycle * (FRand() + 0.5)`) rolled on 94-99% of ticks in some camera mode
-(the pitch refresh rolls of the same function run about 0.8 a second at both rates); if the cycle is near zero there,
-the sway is re-pushed every tick and averages out to slightly less sway at high rates.
+`PlayerTurn.PlayerMove` (AjstMoveRotation's capped turn). Reviewed (2026-12-06): `ProcessSightUnstabilization +0xE36`, rolled on 94-99% of ticks in some camera mode, is the
+sway's bounce, not its timed refresh: when `Abs(YawAccumulation) > YawAccumulationLimit` the speed reverses, the
+accumulation is clamped to the limit and `yawRefleshRemainingTime` restarts with a roll. A bounce on every tick means a
+limit of about zero there (no sway in that mode), the same at any frame rate. The timed refresh (`rem -= DeltaTime`, a
+roll when it goes below 0) and the sway's motion (sub-stepped in an interpolation loop) follow DeltaTime.

@@ -106,6 +106,10 @@ const Fix kReviewed[] = {
     // Sight sway kinematics: YawAccumulation += 0.5 * a * DeltaTime^2 + v * DeltaTime; YawSpeed += a * DeltaTime.
     { "DevilsThirdGame.DevilsThirdCameraBehaviorBattle:ProcessSightUnstabilization", 0, "YawAccumulation" },
     { "DevilsThirdGame.DevilsThirdCameraBehaviorBattle:ProcessSightUnstabilization", 0, "YawSpeed" },
+    // The sway's bounce: when |YawAccumulation| passes YawAccumulationLimit the speed reverses, the accumulation is
+    // clamped to the limit and the refresh timer restarts with a roll. A roll on every tick means a limit of about zero
+    // (no sway in that camera mode): clamped to nothing at any frame rate. The timed refresh (+0x9A3) runs off DeltaTime.
+    { "DevilsThirdGame.DevilsThirdCameraBehaviorBattle:ProcessSightUnstabilization", 0xE36 },
 };
 
 struct Site
