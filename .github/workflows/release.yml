@@ -25,11 +25,11 @@ jobs:
     if: github.repository == 'SideKickSpam/devils-third-recomp'
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: LLVM (the compiler the release bundles)
         id: llvm
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: llvm
           key: llvm-${{ env.LLVM_VERSION }}-${{ env.LLVM_SHA256 }}
@@ -74,7 +74,7 @@ jobs:
           Compress-Archive -Path dist/dt-port -DestinationPath "$name.zip"
           "ZIP=$name.zip" | Out-File -Append $env:GITHUB_ENV
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-x64
           path: ${{ env.ZIP }}
@@ -86,7 +86,7 @@ jobs:
     if: github.repository == 'SideKickSpam/devils-third-recomp'
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Packages (SDL3's X11, Wayland and audio back ends)
         run: |
@@ -97,7 +97,7 @@ jobs:
 
       - name: LLVM (the compiler the release bundles and builds with)
         id: llvm
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: llvm
           key: llvm-linux-${{ env.LLVM_VERSION }}-${{ env.LLVM_LINUX_SHA256 }}-${{ env.LLVM_SOURCE_SHA256 }}-v1
@@ -158,7 +158,7 @@ jobs:
           tar -C dist -czf $name.tar.gz dt-port
           echo "ARCHIVE=$name.tar.gz" >> $GITHUB_ENV
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-x64
           path: ${{ env.ARCHIVE }}
@@ -169,7 +169,7 @@ jobs:
     needs: [windows, linux]
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
       - name: Draft release
