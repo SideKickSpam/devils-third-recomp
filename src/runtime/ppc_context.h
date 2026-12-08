@@ -251,18 +251,37 @@ void ppc_trace_log(uint32_t addr);
 
 // ---- memory ----
 #define PPC_MEMORY_SIZE 0x100000000ull  // the full 32-bit guest address space
-#define PPC_LOAD_U8(ea) (*(volatile uint8_t*)(base + (uint32_t)(ea)))
-#define PPC_LOAD_U16(ea) __builtin_bswap16(*(volatile uint16_t*)(base + (uint32_t)(ea)))
-#define PPC_LOAD_U32(ea) __builtin_bswap32(*(volatile uint32_t*)(base + (uint32_t)(ea)))
-#define PPC_LOAD_U64(ea) __builtin_bswap64(*(volatile uint64_t*)(base + (uint32_t)(ea)))
-#define PPC_LOAD_U16_LE(ea) (*(volatile uint16_t*)(base + (uint32_t)(ea)))
-#define PPC_LOAD_U32_LE(ea) (*(volatile uint32_t*)(base + (uint32_t)(ea)))
-#define PPC_STORE_U8(ea, v) (*(volatile uint8_t*)(base + (uint32_t)(ea)) = (uint8_t)(v))
-#define PPC_STORE_U16(ea, v) (*(volatile uint16_t*)(base + (uint32_t)(ea)) = __builtin_bswap16((uint16_t)(v)))
-#define PPC_STORE_U32(ea, v) (*(volatile uint32_t*)(base + (uint32_t)(ea)) = __builtin_bswap32((uint32_t)(v)))
-#define PPC_STORE_U64(ea, v) (*(volatile uint64_t*)(base + (uint32_t)(ea)) = __builtin_bswap64((uint64_t)(v)))
-#define PPC_STORE_U16_LE(ea, v) (*(volatile uint16_t*)(base + (uint32_t)(ea)) = (uint16_t)(v))
-#define PPC_STORE_U32_LE(ea, v) (*(volatile uint32_t*)(base + (uint32_t)(ea)) = (uint32_t)(v))
+// Guest memory accesses are plain loads and stores (memcpy: any size may overlap any other without aliasing rules
+// getting in the way), so the compiler can optimise them like ordinary memory. What volatile used to guarantee -- that
+// code waiting on memory another thread writes reads it again each time -- comes from PPC_MEMORY_BARRIER, which the
+// recompiler emits on every backward branch (each loop iteration) and for sync, isync, eieio and lwarx: memory is read
+// again after it, as the guest code does. (Volatile accesses had cost the game's rendering thread about a quarter of
+// its time: every stack round trip and repeated field load stayed a real memory access.)
+template <class T>
+inline T ppc_mem_load(const uint8_t* p)
+{
+    T v;
+    __builtin_memcpy(&v, p, sizeof(T));
+    return v;
+}
+template <class T>
+inline void ppc_mem_store(uint8_t* p, T v)
+{
+    __builtin_memcpy(p, &v, sizeof(T));
+}
+#define PPC_MEMORY_BARRIER() __asm__ __volatile__("" ::: "memory")
+#define PPC_LOAD_U8(ea) ppc_mem_load<uint8_t>(base + (uint32_t)(ea))
+#define PPC_LOAD_U16(ea) __builtin_bswap16(ppc_mem_load<uint16_t>(base + (uint32_t)(ea)))
+#define PPC_LOAD_U32(ea) __builtin_bswap32(ppc_mem_load<uint32_t>(base + (uint32_t)(ea)))
+#define PPC_LOAD_U64(ea) __builtin_bswap64(ppc_mem_load<uint64_t>(base + (uint32_t)(ea)))
+#define PPC_LOAD_U16_LE(ea) ppc_mem_load<uint16_t>(base + (uint32_t)(ea))
+#define PPC_LOAD_U32_LE(ea) ppc_mem_load<uint32_t>(base + (uint32_t)(ea))
+#define PPC_STORE_U8(ea, v) ppc_mem_store<uint8_t>(base + (uint32_t)(ea), (uint8_t)(v))
+#define PPC_STORE_U16(ea, v) ppc_mem_store<uint16_t>(base + (uint32_t)(ea), __builtin_bswap16((uint16_t)(v)))
+#define PPC_STORE_U32(ea, v) ppc_mem_store<uint32_t>(base + (uint32_t)(ea), __builtin_bswap32((uint32_t)(v)))
+#define PPC_STORE_U64(ea, v) ppc_mem_store<uint64_t>(base + (uint32_t)(ea), __builtin_bswap64((uint64_t)(v)))
+#define PPC_STORE_U16_LE(ea, v) ppc_mem_store<uint16_t>(base + (uint32_t)(ea), (uint16_t)(v))
+#define PPC_STORE_U32_LE(ea, v) ppc_mem_store<uint32_t>(base + (uint32_t)(ea), (uint32_t)(v))
 
 // ---- integer helpers ----
 inline uint32_t ppc_rotl(uint32_t x, uint32_t n) { return (x << (n & 31)) | (x >> ((32 - n) & 31)); }

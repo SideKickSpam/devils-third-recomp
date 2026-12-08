@@ -85,6 +85,9 @@ private:
 
     uint32_t tFloat = 0, tVec4 = 0, tVec2 = 0, tInt = 0, tUint = 0, tBool = 0;
     uint32_t function = 0, gprs = 0, constants = 0;
+    // Without relative GPR addressing each register is a variable of its own (gprVars): drivers keep a large
+    // function-local array (128 vec4, 2 KB per invocation) in memory, separate variables in registers.
+    std::array<uint32_t, 128> gprVars{};
     std::vector<uint32_t> interfaceVars;
     std::array<uint32_t, MaxTextures> textures{};
     uint32_t textureMask = 0, outputMask = 0, bufferMask = 0;
@@ -132,6 +135,21 @@ private:
         return false;
     }
 
+    bool UsesRelativeGprs() const
+    {
+        for (const auto& clause : prog.alu)
+            for (const AluGroup& g : clause)
+                for (const Alu& a : g.insts)
+                {
+                    if (a.writeMask && a.dstRel)
+                        return true;
+                    for (const AluSource& src : a.src)
+                        if (src.sel < 128 && src.rel)
+                            return true;
+                }
+        return false;
+    }
+
     uint32_t FunctionVar(uint32_t type, const char* name)
     {
         const uint32_t v = b.Emit(OpVariable, b.Pointer(Function, type), { Function });
@@ -162,7 +180,11 @@ private:
         b.Name(function, "main");
         b.Label(b.NewId());
         // All function variables must be declared at the top of the entry block.
-        gprs = FunctionVar(b.Array(tVec4, 128), "R");
+        if (UsesRelativeGprs())
+            gprs = FunctionVar(b.Array(tVec4, 128), "R");
+        else
+            for (uint32_t i = 0; i < 128; i++)
+                gprVars[i] = FunctionVar(tVec4, "R");
         if (req.stage == Stage::Pixel && req.debugGpr >= 0)
             debugVar = FunctionVar(tVec4, "debug");
         vAr = FunctionVar(b.Array(tInt, 4), "AR");
@@ -305,6 +327,8 @@ private:
     // ---- register file ----
     uint32_t GprPtr(uint32_t gpr, uint32_t chan)
     {
+        if (!gprs)
+            return b.Emit(OpAccessChain, b.Pointer(Function, tFloat), { gprVars[gpr], b.ConstU(chan) });
         return b.Emit(OpAccessChain, b.Pointer(Function, tFloat), { gprs, b.ConstU(gpr), b.ConstU(chan) });
     }
     uint32_t GprPtrDyn(uint32_t gprIndex, uint32_t chan)
@@ -315,12 +339,12 @@ private:
     void StoreGpr(uint32_t gpr, uint32_t chan, uint32_t value) { b.EmitNoResult(OpStore, { GprPtr(gpr, chan), value }); }
     uint32_t LoadGprVec(uint32_t gpr)
     {
-        const uint32_t ptr = b.Emit(OpAccessChain, b.Pointer(Function, tVec4), { gprs, b.ConstU(gpr) });
+        const uint32_t ptr = gprs ? b.Emit(OpAccessChain, b.Pointer(Function, tVec4), { gprs, b.ConstU(gpr) }) : gprVars[gpr];
         return b.Emit(OpLoad, tVec4, { ptr });
     }
     void StoreGpr(uint32_t gpr, uint32_t vec4)
     {
-        const uint32_t ptr = b.Emit(OpAccessChain, b.Pointer(Function, tVec4), { gprs, b.ConstU(gpr) });
+        const uint32_t ptr = gprs ? b.Emit(OpAccessChain, b.Pointer(Function, tVec4), { gprs, b.ConstU(gpr) }) : gprVars[gpr];
         b.EmitNoResult(OpStore, { ptr, vec4 });
     }
     uint32_t ConstantPtr(uint32_t index, uint32_t chan)

@@ -83,6 +83,11 @@ const Fix kFixes[] = {
     // a tick count into the swing (so the spark came early at high rates). Scaled steps are 0 or 1 above 50 fps, so the
     // counter still passes every value (the watch).
     { "DevilsThirdGame.DevilsThirdPlayerPawn:UpdateWeaponSparkFx", 0, "m_SparkFxCheckCounter" },
+    // The mounted heavy machine gun's overheat: CalcCoolDown takes a fixed amount off over_heat_vol.OverHeat.down_vol
+    // every tick (runs of ~29 ticks), so it cooled three times as fast at 150 fps (the watch, 2026-12-06).
+    { "DevilsThirdGame.DevilsThirdFireWeaponHMG:CalcCoolDown", 0, "down_vol" },
+    // The FGM-148 missile's Tick turns vRot.Pitch by a fixed amount every tick (the watch, 2026-11-25 and 2026-12-06).
+    { "DevilsThirdGame.DevilsThirdProj_RL_FGM148:Tick", 0x5E },
 };
 
 // Sites the watch flags that were reviewed and are not frame-tied: it reports them no more.
@@ -99,6 +104,8 @@ const Fix kReviewed[] = {
     { "DevilsThirdGame.DevilsThirdPlayerController:PlayerTurn.PlayerMove", 0x115 },
     { "DevilsThirdGame.DevilsThirdPlayerController:PlayerTurn.PlayerMove", 0, "MoveRotation" },
     { "DevilsThirdGame.DevilsThirdPlayerController:PlayerAttacking.PlayerMove", 0, "MoveRotation" },
+    // (The same capped turn while walking: flagged by the watch at share -0.24 +- 0.19, carried over on 57% of ticks.)
+    { "DevilsThirdGame.DevilsThirdPlayerController:PlayerWalking.PlayerMove", 0, "MoveRotation" },
     // m_SpecialModeRatio += FClamp(vSpecialDiff, -1.2 * DeltaTime, 0.4 * DeltaTime): a rate limit, the rest snaps.
     { "DevilsThirdGame.DevilsThirdGfxMovieHud:UpdateSpecialGauge", 0, "m_SpecialModeRatio" },
     // MissionObjectiveMessageRemainingTime -= DeltaTime.

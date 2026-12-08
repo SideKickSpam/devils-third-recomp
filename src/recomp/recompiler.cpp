@@ -335,14 +335,18 @@ void Recompiler::RecompileFunction(const Function& fn, std::string& out)
         case Op::LSWI: print("\tppc_lswi(ctx, base, {}, {}, {});\n", ra ? Gpr(ra) : std::string("0u"), d, rb); break;
         case Op::STSWI: print("\tppc_stswi(ctx, base, {}, {}, {});\n", ra ? Gpr(ra) : std::string("0u"), d, rb); break;
         case Op::LWARX:
-            print("\tea = {};\n\tctx.reserved = true; ctx.reserveAddr = ea; ctx.reserveValue = PPC_LOAD_U32(ea); {} = ctx.reserveValue;\n",
+            print("\tPPC_MEMORY_BARRIER();\n\tea = {};\n\tctx.reserved = true; ctx.reserveAddr = ea; ctx.reserveValue = PPC_LOAD_U32(ea); {} = ctx.reserveValue;\n",
                 EaX(ra, rb), Gpr(d));
             break;
         case Op::STWCX_RC: print("\tppc_stwcx(ctx, base, {}, {});\n", EaX(ra, rb), Gpr(d)); break;
         case Op::DCBZ: case Op::DCBZ_L: print("\t__builtin_memset(base + (({}) & ~31u), 0, 32);\n", EaX(ra, rb)); break;
         case Op::DCBST: case Op::DCBF: case Op::DCBI: case Op::DCBT: case Op::DCBTST: case Op::ICBI:
+            break;  // cache hints: no-ops on the host
         case Op::SYNC: case Op::ISYNC: case Op::EIEIO: case Op::TLBSYNC:
-            break;  // cache and ordering hints: no-ops on the host
+            // Ordering: the host's (x86) memory order covers the hardware side; the compiler must not move guest
+            // memory accesses across it either.
+            print("\tPPC_MEMORY_BARRIER();\n");
+            break;
 
         // ---- floating-point loads/stores ----
         case Op::LFS: case Op::LFSU: case Op::LFSX: case Op::LFSUX:
@@ -549,7 +553,7 @@ void Recompiler::RecompileFunction(const Function& fn, std::string& out)
                 print("\tctx.lr = {};\n\t{}\n", next, call(a, target));
             }
             else if (inFunction(target) && !image.importCalls.count(a))
-                print("\tgoto loc_{:08X};\n", target);
+                print("\t{}goto loc_{:08X};\n", target <= a ? "PPC_MEMORY_BARRIER(); " : "", target);
             else
                 print("\t{}\n\treturn;\n", call(a, target));
             break;
@@ -567,7 +571,7 @@ void Recompiler::RecompileFunction(const Function& fn, std::string& out)
                     print("{} ctx.lr = {}; {} }}\n", open, next, call(a, target));
             }
             else if (inFunction(target))
-                print("{} goto loc_{:08X}; }}\n", open, target);
+                print("{} {}goto loc_{:08X}; }}\n", open, target <= a ? "PPC_MEMORY_BARRIER(); " : "", target);
             else
                 print("{} {} return; }}\n", open, call(a, target));
             break;

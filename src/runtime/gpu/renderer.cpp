@@ -12,6 +12,7 @@
 #include "device.h"
 #include "gx2_types.h"
 #include "png.h"
+#include "recorder.h"
 #include "programs.h"
 #include "shader/r700.h"
 #include "shader/translator.h"
@@ -1033,7 +1034,7 @@ void SubmitQueriesEarly()
 }
 
 // Inside a render pass, before a draw: start the open query's piece for this pass.
-void QueryBeforeDraw(VkCommandBuffer cmd)
+void QueryBeforeDraw()
 {
     if (!gOpenQuery.active || gOpenQuery.begun || !gQueryPool)
         return;
@@ -1043,7 +1044,8 @@ void QueryBeforeDraw(VkCommandBuffer cmd)
         return;
     }
     const uint32_t index = Dev().Slot() * QueriesPerSlot + gQueryNext++;
-    vkCmdBeginQuery(cmd, gQueryPool, index, Dev().PreciseOcclusion() ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+    const VkQueryControlFlags flags = Dev().PreciseOcclusion() ? VK_QUERY_CONTROL_PRECISE_BIT : 0;
+    rec::Record([pool = gQueryPool, index, flags](VkCommandBuffer cmd) { vkCmdBeginQuery(cmd, pool, index, flags); });
     gOpenQuery.begun = true;
     gOpenQuery.indices.push_back(index);
 }
@@ -1051,7 +1053,10 @@ void QueryBeforeDraw(VkCommandBuffer cmd)
 void QueryEndPiece()
 {
     if (gOpenQuery.begun)
-        vkCmdEndQuery(Dev().Cmd(), gQueryPool, gOpenQuery.indices.back()), gOpenQuery.begun = false;
+    {
+        rec::Record([pool = gQueryPool, index = gOpenQuery.indices.back()](VkCommandBuffer cmd) { vkCmdEndQuery(cmd, pool, index); });
+        gOpenQuery.begun = false;
+    }
 }
 
 void EndPass()
@@ -1059,7 +1064,7 @@ void EndPass()
     if (gRendering)
     {
         QueryEndPiece();
-        vkCmdEndRendering(Dev().Cmd());
+        rec::Record([](VkCommandBuffer cmd) { vkCmdEndRendering(cmd); });
         gRendering = false;
         gPassKey = {};
         const std::vector<PassTarget> targets = std::move(gPassTargets);
@@ -1069,13 +1074,36 @@ void EndPass()
     }
 }
 
+// Record a layout transition with a full barrier (as Device::Transition): the layout is tracked here, the barrier
+// recorded by the recorder.
+void Transition(Image& img, VkImageLayout layout)
+{
+    // Read-only to read-only needs nothing; any other same-layout pair (two clears, two passes on one attachment)
+    // still needs the write ordered before what follows.
+    if (img.layout == layout && layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        return;
+    VkImageMemoryBarrier b{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+    b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    b.oldLayout = img.layout;
+    b.newLayout = layout;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = img.image;
+    b.subresourceRange = { img.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS };
+    img.layout = layout;
+    rec::Record([b](VkCommandBuffer cmd) {
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
+            nullptr, 1, &b);
+    });
+}
+
 // Move an image to a layout outside a rendering pass (a no-op when it is already there).
 void EnsureLayout(Image& img, VkImageLayout layout)
 {
     if (img.layout == layout)
         return;
     EndPass();
-    Dev().Transition(Dev().Cmd(), img, layout);
+    Transition(img, layout);
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1499,7 +1527,6 @@ void Upload(GpuSurface& g, const Surface& described, bool recheck = true, uint32
     }
     Image& target = scaled ? g.upload : g.image;
     EnsureLayout(target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkCommandBuffer cmd = Dev().Cmd();
     std::vector<uint8_t> linear;
     for (uint32_t level = 0; level < g.levels; level++)
     {
@@ -1520,7 +1547,9 @@ void Upload(GpuSurface& g, const Surface& described, bool recheck = true, uint32
         copy.bufferImageHeight = (h + info->blockSize - 1) / info->blockSize * info->blockSize;
         copy.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level, 0, g.is3D ? 1 : g.depth };
         copy.imageExtent = { w, h, g.is3D ? std::max(1u, g.depth >> level) : 1 };
-        vkCmdCopyBufferToImage(cmd, up.buffer, target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        rec::Record([buffer = up.buffer, image = target.image, copy](VkCommandBuffer cmd) {
+            vkCmdCopyBufferToImage(cmd, buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        });
     }
     if (scaled)
     {
@@ -1532,11 +1561,13 @@ void Upload(GpuSurface& g, const Surface& described, bool recheck = true, uint32
         bl.srcSubresource = bl.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, g.depth };
         bl.srcOffsets[1] = { int32_t(g.guestWidth), int32_t(g.guestHeight), 1 };
         bl.dstOffsets[1] = { int32_t(g.width), int32_t(g.height), 1 };
-        vkCmdBlitImage(cmd, g.upload.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g.image.image,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, linearFilter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+        rec::Record([src = g.upload.image, dst = g.image.image, bl, linearFilter](VkCommandBuffer cmd) {
+            vkCmdBlitImage(cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl,
+                linearFilter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+        });
     }
     // Order the upload before whatever writes the image next (a copy into it, say) even in the same layout.
-    Dev().Transition(cmd, g.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    Transition(g.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     g.cpuDirty = false;
 }
 
@@ -1570,7 +1601,6 @@ void BeginGpuTiming()
 {
     if (!gStatsOn)
         return;
-    VkCommandBuffer cmd = Dev().Cmd();
     if (!gTimestamps)
     {
         VkQueryPoolCreateInfo qi{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
@@ -1592,7 +1622,9 @@ void BeginGpuTiming()
             for (uint32_t i : ts.pairs)
                 gGpuSnapshotMs += double(t[i + 1] - t[i]) * period;
             gGpuFrames++;
-            if (gGpuLastMs > 40 && !ts.marks.empty())
+            // DT_GPU_SLOW_MS (testing): the threshold for the per-segment breakdown (default 40 ms).
+            static const double slowMs = getenv("DT_GPU_SLOW_MS") ? atof(getenv("DT_GPU_SLOW_MS")) : 40.0;
+            if (gGpuLastMs > slowMs && !ts.marks.empty())
             {
                 struct Segment
                 {
@@ -1609,7 +1641,7 @@ void BeginGpuTiming()
                 std::sort(segments.begin(), segments.end(), [](const Segment& a, const Segment& b) { return a.ms > b.ms; });
                 std::string top;
                 char line[256];
-                for (size_t k = 0; k < std::min<size_t>(segments.size(), 8); k++)
+                for (size_t k = 0; k < std::min<size_t>(segments.size(), slowMs < 40 ? 16 : 8); k++)
                 {
                     const GpuMark& m = *segments[k].mark;
                     snprintf(line, sizeof line, "%s%s %08X %ux%u (%u draws) %.1f", top.empty() ? "" : "; ", m.kind, m.addr,
@@ -1627,8 +1659,10 @@ void BeginGpuTiming()
             }
         }
     }
-    vkCmdResetQueryPool(cmd, gTimestamps, base, TimestampsPerSlot);
-    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, gTimestamps, base);
+    rec::Record([pool = gTimestamps, base](VkCommandBuffer cmd) {
+        vkCmdResetQueryPool(cmd, pool, base, TimestampsPerSlot);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pool, base);
+    });
     ts.used = 2, ts.active = true, ts.frame = Dev().FrameIndex();
     ts.pairs.clear(), ts.marks.clear();
 }
@@ -1642,7 +1676,9 @@ void GpuMarkHere(const char* kind, uint32_t addr, uint32_t width, uint32_t heigh
     if (!ts.active || ts.used + 1 > TimestampsPerSlot)
         return;
     const uint32_t index = ts.used++;
-    vkCmdWriteTimestamp(Dev().Cmd(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gTimestamps, Dev().Slot() * TimestampsPerSlot + index);
+    rec::Record([pool = gTimestamps, query = Dev().Slot() * TimestampsPerSlot + index](VkCommandBuffer cmd) {
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, query);
+    });
     ts.marks.push_back({ index, kind, addr, width, height, 0 });
 }
 
@@ -1676,7 +1712,9 @@ uint32_t GpuTimestamp(VkPipelineStageFlagBits stage, uint32_t pairIndex = ~0u)
     }
     else
         index++;
-    vkCmdWriteTimestamp(Dev().Cmd(), stage, gTimestamps, Dev().Slot() * TimestampsPerSlot + index);
+    rec::Record([pool = gTimestamps, stage, query = Dev().Slot() * TimestampsPerSlot + index](VkCommandBuffer cmd) {
+        vkCmdWriteTimestamp(cmd, stage, pool, query);
+    });
     return index;
 }
 
@@ -1691,7 +1729,6 @@ Image& Snapshot(GpuSurface& g)
     EndPass();
     gStats.snapshots++;
     gStats.snapshotsBySurface[(uint64_t(g.addr) << 32) | (g.isDepth ? 1u : 0u)]++;
-    VkCommandBuffer cmd = Dev().Cmd();
     if (!g.snapshot.image)
     {
         ImageDesc d;
@@ -1707,7 +1744,7 @@ Image& Snapshot(GpuSurface& g)
         g.snapshot = Dev().CreateImage(d);
     }
     EnsureLayout(g.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    Dev().Transition(cmd, g.snapshot, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    Transition(g.snapshot, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     std::vector<VkImageCopy> copies;
     for (uint32_t level = 0; level < g.levels; level++)
     {
@@ -1718,9 +1755,11 @@ Image& Snapshot(GpuSurface& g)
     }
     GpuMarkHere("snapshot", g.addr, g.width, g.height);
     const uint32_t timing = GpuTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
-    vkCmdCopyImage(cmd, g.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g.snapshot.image,
-        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(copies.size()), copies.data());
-    Dev().Transition(cmd, g.snapshot, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    rec::Record([src = g.image.image, dst = g.snapshot.image, copies = std::move(copies)](VkCommandBuffer cmd) {
+        vkCmdCopyImage(cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            uint32_t(copies.size()), copies.data());
+    });
+    Transition(g.snapshot, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     if (timing != ~0u)
         GpuTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timing);
     return g.snapshot;
@@ -1773,7 +1812,7 @@ void EnsureScratch(VkDeviceSize bytes)
     gScratchSize = bytes;
 }
 
-void ScratchBarrier(VkCommandBuffer cmd, VkAccessFlags srcAccess, VkAccessFlags dstAccess)
+void ScratchBarrier(VkAccessFlags srcAccess, VkAccessFlags dstAccess)
 {
     VkBufferMemoryBarrier barrier{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
     barrier.srcAccessMask = srcAccess;
@@ -1781,8 +1820,10 @@ void ScratchBarrier(VkCommandBuffer cmd, VkAccessFlags srcAccess, VkAccessFlags 
     barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.buffer = gScratch;
     barrier.size = VK_WHOLE_SIZE;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &barrier, 0,
-        nullptr);
+    rec::Record([barrier](VkCommandBuffer cmd) {
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &barrier, 0,
+            nullptr);
+    });
 }
 
 // Bytes per element and block width (4 for BCn) of a Vulkan format the renderer makes surfaces in.
@@ -1836,12 +1877,15 @@ void CopyBlocks(GpuSurface& src, GpuSurface& dst, const std::vector<LevelCopy>& 
     EnsureScratch(offset);
     EnsureLayout(src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     EnsureLayout(dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkCommandBuffer cmd = Dev().Cmd();
-    vkCmdCopyImageToBuffer(cmd, src.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, gScratch, uint32_t(out.size()), out.data());
-    ScratchBarrier(cmd, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-    vkCmdCopyBufferToImage(cmd, gScratch, dst.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(in.size()), in.data());
-    Dev().Transition(cmd, dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);  // before the next write into it
-    ScratchBarrier(cmd, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    rec::Record([image = src.image.image, scratch = gScratch, out = std::move(out)](VkCommandBuffer cmd) {
+        vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, scratch, uint32_t(out.size()), out.data());
+    });
+    ScratchBarrier(VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    rec::Record([image = dst.image.image, scratch = gScratch, in = std::move(in)](VkCommandBuffer cmd) {
+        vkCmdCopyBufferToImage(cmd, scratch, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(in.size()), in.data());
+    });
+    Transition(dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);  // before the next write into it
+    ScratchBarrier(VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
 }
 
 // Whether two formats hold the same data as blocks and elements: a BCn format and an uncompressed one whose
@@ -2340,7 +2384,6 @@ void CreateLayouts()
         VK_CHECK(vkCreateDescriptorPool(Dev().Handle(), &dci, nullptr, &pool));
     }
     // Black stand-ins for textures that are missing or cannot be sampled, one per image type a shader can declare.
-    VkCommandBuffer cmd = Dev().Cmd();
     for (int i = 0; i < 4; i++)
     {
         ImageDesc d;
@@ -2361,11 +2404,13 @@ void CreateLayouts()
         vci.format = d.format;
         vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, d.layers };
         VK_CHECK(vkCreateImageView(Dev().Handle(), &vci, nullptr, &gDummy[i].view));
-        Dev().Transition(cmd, gDummy[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        Transition(gDummy[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkClearColorValue zero{};
         VkImageSubresourceRange range{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, d.layers };
-        vkCmdClearColorImage(cmd, gDummy[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
-        Dev().Transition(cmd, gDummy[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        rec::Record([image = gDummy[i].image, zero, range](VkCommandBuffer cmd) {
+            vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+        });
+        Transition(gDummy[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
 }
 
@@ -2906,7 +2951,6 @@ void DoDraw(uint32_t mode, uint32_t count, uint32_t indexType, uint32_t indices,
         attached.push_back(depth->surface), areaW = std::min(areaW, depth->width), areaH = std::min(areaH, depth->height);
 
     // ---- resources (all transfers happen before the rendering pass begins) ----
-    VkCommandBuffer cmd = Dev().Cmd();
     VkDescriptorImageInfo images[2][16];
     // The engine's canvas text (subtitles, loading tips, SKIP: pixel shader 118E83C5, a textured quad) samples a bitmap
     // font whose glyphs are packed tightly in one texture. Drawn 1:1 at 720p that is exact; magnified (1440p), bilinear
@@ -3357,51 +3401,8 @@ void DoDraw(uint32_t mode, uint32_t count, uint32_t indexType, uint32_t indices,
     const VkPipeline pipeline = FindPipeline(key).pipeline;
 
     timer.Lap(gStats.tPipeline);
-    // ---- descriptors ----
-    VkDescriptorSetAllocateInfo dai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-    dai.descriptorPool = CurrentPool();
-    dai.descriptorSetCount = 1;
-    dai.pSetLayouts = &gSetLayout;
-    VkDescriptorSet set;
-    VK_CHECK(vkAllocateDescriptorSets(Dev().Handle(), &dai, &set));
-    static std::vector<VkWriteDescriptorSet> writes;  // (reused: one draw at a time, under gMutex)
-    writes.clear();
-    for (int stage = 0; stage < 2; stage++)
-    {
-        VkWriteDescriptorSet w{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-        w.dstSet = set;
-        w.dstBinding = stage ? shader::BindingPsConstants : shader::BindingVsConstants;
-        w.descriptorCount = 1;
-        w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        w.pBufferInfo = &constants[stage];
-        writes.push_back(w);
-        if (stage == 0)
-            for (uint32_t n = 0; n < 16; n++)
-                if (vsm.bufferMask & (1u << n))
-                {
-                    VkWriteDescriptorSet b{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-                    b.dstSet = set;
-                    b.dstBinding = shader::BindingVsBuffers + n;
-                    b.descriptorCount = 1;
-                    b.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                    b.pBufferInfo = &vtxBuffers[n];
-                    writes.push_back(b);
-                }
-        const uint32_t mask = stage ? psm.textureMask : vsm.textureMask;
-        for (uint32_t i = 0; i < 16; i++)
-        {
-            if (!(mask & (1u << i)))
-                continue;
-            VkWriteDescriptorSet t{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-            t.dstSet = set;
-            t.dstBinding = (stage ? shader::BindingPsTextures : shader::BindingVsTextures) + i;
-            t.descriptorCount = 1;
-            t.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            t.pImageInfo = &images[stage][i];
-            writes.push_back(t);
-        }
-    }
-    vkUpdateDescriptorSets(Dev().Handle(), uint32_t(writes.size()), writes.data(), 0, nullptr);
+    // ---- descriptors (allocated and written by the recorder, with the draw) ----
+    const VkDescriptorPool pool = CurrentPool();
 
     timer.Lap(gStats.tDescriptors);
     // ---- render ----
@@ -3418,7 +3419,7 @@ void DoDraw(uint32_t mode, uint32_t count, uint32_t indexType, uint32_t indices,
             colorInfo[i] = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
             if (!colors[i])
                 continue;  // a gap: no attachment at this location
-            Dev().Transition(cmd, colors[i]->surface->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            Transition(colors[i]->surface->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
             colorInfo[i].imageView = colors[i]->view;
             colorInfo[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             colorInfo[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -3427,7 +3428,7 @@ void DoDraw(uint32_t mode, uint32_t count, uint32_t indexType, uint32_t indices,
         VkRenderingAttachmentInfo depthInfo{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
         if (depth)
         {
-            Dev().Transition(cmd, depth->surface->image, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+            Transition(depth->surface->image, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
             depthInfo.imageView = depth->view;
             depthInfo.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
             depthInfo.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -3441,7 +3442,16 @@ void DoDraw(uint32_t mode, uint32_t count, uint32_t indexType, uint32_t indices,
         ri.pDepthAttachment = depth ? &depthInfo : nullptr;
         ri.pStencilAttachment = hasStencil ? &depthInfo : nullptr;
         GpuMarkHere("pass", colors[0] ? colors[0]->surface->addr : depth ? depth->surface->addr : 0, areaW, areaH);
-        vkCmdBeginRendering(cmd, &ri);
+        rec::Record([colorInfo, depthInfo, area = ri.renderArea, colorCount, hasDepth = bool(depth), hasStencil](VkCommandBuffer cmd) {
+            VkRenderingInfo info{ VK_STRUCTURE_TYPE_RENDERING_INFO };
+            info.renderArea = area;
+            info.layerCount = 1;
+            info.colorAttachmentCount = colorCount;
+            info.pColorAttachments = colorInfo.data();
+            info.pDepthAttachment = hasDepth ? &depthInfo : nullptr;
+            info.pStencilAttachment = hasStencil ? &depthInfo : nullptr;
+            vkCmdBeginRendering(cmd, &info);
+        });
         gStats.passes++;
         gRendering = true;
         gPassKey = passKey;
@@ -3487,13 +3497,50 @@ void DoDraw(uint32_t mode, uint32_t count, uint32_t indexType, uint32_t indices,
     static Recorded rec;
     if (rec.epoch != Dev().CommandEpoch())
         rec = {}, rec.epoch = Dev().CommandEpoch();
-    if (rec.pipeline != pipeline)
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline), rec.pipeline = pipeline;
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gPipelineLayout, 0, 1, &set, 0, nullptr);
+    // What the recorder does for this draw: allocate and write its descriptor set, bind what changed, set the dynamic
+    // state that changed, draw.
+    struct DrawOp
+    {
+        VkDescriptorPool pool;
+        VkPipeline pipeline;  // null: already bound
+        uint32_t vtxMask, textureMask[2], vertexBindCount, dynamic;
+        VkDescriptorBufferInfo constants[2];
+        VkDescriptorBufferInfo vtx[16];
+        VkDescriptorImageInfo images[2][16];
+        uint32_t vertexBinding[16];
+        VkBuffer vertexBuffer[16];
+        VkDeviceSize vertexOffset[16];
+        VkViewport viewport;
+        VkRect2D scissor;
+        float depthBias[3], blend[4];
+        uint8_t stencil[6];
+        VkBuffer indexBuffer;
+        VkDeviceSize indexOffset;
+        VkIndexType indexType;
+        uint32_t count, instances, firstVertex;
+        int32_t baseVertex;
+    };
+    static_assert(std::is_trivially_copyable_v<DrawOp>);
+    DrawOp op;
+    op.pool = pool;
+    op.pipeline = rec.pipeline != pipeline ? pipeline : VK_NULL_HANDLE;
+    rec.pipeline = pipeline;
+    op.vtxMask = vsm.bufferMask & 0xFFFF;
+    op.textureMask[0] = vsm.textureMask & 0xFFFF, op.textureMask[1] = psm.textureMask & 0xFFFF;
+    op.constants[0] = constants[0], op.constants[1] = constants[1];
+    for (uint32_t n = 0; n < 16; n++)
+        if (op.vtxMask & (1u << n))
+            op.vtx[n] = vtxBuffers[n];
+    for (int stage = 0; stage < 2; stage++)
+        for (uint32_t i = 0; i < 16; i++)
+            if (op.textureMask[stage] & (1u << i))
+                op.images[stage][i] = images[stage][i];
+    op.vertexBindCount = 0;
     for (auto& [b, bind] : vertexBinds)
-        if (b >= 16 || rec.vertexBuffers[b] != bind)
+        if ((b >= 16 || rec.vertexBuffers[b] != bind) && op.vertexBindCount < 16)
         {
-            vkCmdBindVertexBuffers(cmd, b, 1, &bind.first, &bind.second);
+            op.vertexBinding[op.vertexBindCount] = b, op.vertexBuffer[op.vertexBindCount] = bind.first;
+            op.vertexOffset[op.vertexBindCount++] = bind.second;
             if (b < 16)
                 rec.vertexBuffers[b] = bind;
         }
@@ -3519,24 +3566,17 @@ void DoDraw(uint32_t mode, uint32_t count, uint32_t indexType, uint32_t indices,
     const StencilMask& back = st.backfaceStencil ? st.maskBack : st.maskFront;
     const uint8_t stencil[6] = { st.maskFront.compare, st.maskFront.write, st.maskFront.ref, back.compare, back.write, back.ref };
     const bool valid = rec.dynamicValid;
+    op.dynamic = 0;
     if (!valid || memcmp(&rec.viewport, &viewport, sizeof(viewport)))
-        vkCmdSetViewport(cmd, 0, 1, &viewport), rec.viewport = viewport;
+        op.dynamic |= 1, op.viewport = viewport, rec.viewport = viewport;
     if (!valid || memcmp(&rec.scissor, &scissor, sizeof(scissor)))
-        vkCmdSetScissor(cmd, 0, 1, &scissor), rec.scissor = scissor;
+        op.dynamic |= 2, op.scissor = scissor, rec.scissor = scissor;
     if (!valid || memcmp(rec.depthBias, depthBias, sizeof(depthBias)))
-        vkCmdSetDepthBias(cmd, depthBias[0], depthBias[1], depthBias[2]), memcpy(rec.depthBias, depthBias, sizeof(depthBias));
+        op.dynamic |= 4, memcpy(op.depthBias, depthBias, sizeof(depthBias)), memcpy(rec.depthBias, depthBias, sizeof(depthBias));
     if (!valid || memcmp(rec.blend, st.blendConstant, sizeof(rec.blend)))
-        vkCmdSetBlendConstants(cmd, st.blendConstant), memcpy(rec.blend, st.blendConstant, sizeof(rec.blend));
+        op.dynamic |= 8, memcpy(op.blend, st.blendConstant, sizeof(op.blend)), memcpy(rec.blend, st.blendConstant, sizeof(rec.blend));
     if (!valid || memcmp(rec.stencil, stencil, sizeof(stencil)))
-    {
-        vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_BIT, stencil[0]);
-        vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_BIT, stencil[1]);
-        vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_BIT, stencil[2]);
-        vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_BACK_BIT, stencil[3]);
-        vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_BACK_BIT, stencil[4]);
-        vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_BACK_BIT, stencil[5]);
-        memcpy(rec.stencil, stencil, sizeof(stencil));
-    }
+        op.dynamic |= 16, memcpy(op.stencil, stencil, sizeof(stencil)), memcpy(rec.stencil, stencil, sizeof(stencil));
     rec.dynamicValid = true;
     gStats.draws++;
     if (gStatsOn && gTimestamps)
@@ -3678,14 +3718,82 @@ void DoDraw(uint32_t mode, uint32_t count, uint32_t indexType, uint32_t indices,
         PhaseTimer& t;
         ~RecordLap() { t.Lap(gStats.tRecord); }
     } recordLap{ timer };
-    QueryBeforeDraw(cmd);
-    if (indexBuffer)
-    {
-        vkCmdBindIndexBuffer(cmd, indexBuffer, indexOffset, vkIndexType);
-        vkCmdDrawIndexed(cmd, drawCount, std::max(1u, instances), 0, vertexOffset, 0);
-    }
-    else
-        vkCmdDraw(cmd, drawCount, std::max(1u, instances), drawFirstVertex, 0);
+    QueryBeforeDraw();
+    op.indexBuffer = indexBuffer, op.indexOffset = indexOffset, op.indexType = vkIndexType;
+    op.count = drawCount, op.instances = std::max(1u, instances), op.firstVertex = drawFirstVertex, op.baseVertex = vertexOffset;
+    rec::Record([op, layout = gPipelineLayout, setLayout = gSetLayout](VkCommandBuffer cmd) {
+        VkDescriptorSetAllocateInfo dai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+        dai.descriptorPool = op.pool;
+        dai.descriptorSetCount = 1;
+        dai.pSetLayouts = &setLayout;
+        VkDescriptorSet set;
+        VK_CHECK(vkAllocateDescriptorSets(Dev().Handle(), &dai, &set));
+        VkWriteDescriptorSet writes[2 + 16 + 32];
+        uint32_t n = 0;
+        for (int stage = 0; stage < 2; stage++)
+        {
+            VkWriteDescriptorSet& w = writes[n++];
+            w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+            w.dstSet = set;
+            w.dstBinding = stage ? shader::BindingPsConstants : shader::BindingVsConstants;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            w.pBufferInfo = &op.constants[stage];
+            if (stage == 0)
+                for (uint32_t b = 0; b < 16; b++)
+                    if (op.vtxMask & (1u << b))
+                    {
+                        VkWriteDescriptorSet& v = writes[n++];
+                        v = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+                        v.dstSet = set;
+                        v.dstBinding = shader::BindingVsBuffers + b;
+                        v.descriptorCount = 1;
+                        v.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                        v.pBufferInfo = &op.vtx[b];
+                    }
+            for (uint32_t i = 0; i < 16; i++)
+                if (op.textureMask[stage] & (1u << i))
+                {
+                    VkWriteDescriptorSet& t = writes[n++];
+                    t = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+                    t.dstSet = set;
+                    t.dstBinding = (stage ? shader::BindingPsTextures : shader::BindingVsTextures) + i;
+                    t.descriptorCount = 1;
+                    t.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                    t.pImageInfo = &op.images[stage][i];
+                }
+        }
+        vkUpdateDescriptorSets(Dev().Handle(), n, writes, 0, nullptr);
+        if (op.pipeline)
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, op.pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+        for (uint32_t i = 0; i < op.vertexBindCount; i++)
+            vkCmdBindVertexBuffers(cmd, op.vertexBinding[i], 1, &op.vertexBuffer[i], &op.vertexOffset[i]);
+        if (op.dynamic & 1)
+            vkCmdSetViewport(cmd, 0, 1, &op.viewport);
+        if (op.dynamic & 2)
+            vkCmdSetScissor(cmd, 0, 1, &op.scissor);
+        if (op.dynamic & 4)
+            vkCmdSetDepthBias(cmd, op.depthBias[0], op.depthBias[1], op.depthBias[2]);
+        if (op.dynamic & 8)
+            vkCmdSetBlendConstants(cmd, op.blend);
+        if (op.dynamic & 16)
+        {
+            vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_BIT, op.stencil[0]);
+            vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_BIT, op.stencil[1]);
+            vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_BIT, op.stencil[2]);
+            vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_BACK_BIT, op.stencil[3]);
+            vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_BACK_BIT, op.stencil[4]);
+            vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_BACK_BIT, op.stencil[5]);
+        }
+        if (op.indexBuffer)
+        {
+            vkCmdBindIndexBuffer(cmd, op.indexBuffer, op.indexOffset, op.indexType);
+            vkCmdDrawIndexed(cmd, op.count, op.instances, 0, op.baseVertex, 0);
+        }
+        else
+            vkCmdDraw(cmd, op.count, op.instances, op.firstVertex, 0);
+    });
     gDrawsSinceQueryEnd++;
     // DT_CAPTURE_EACH_DRAW (environment): during a capture, end the pass after every draw, so each draw's result is
     // saved (and DT_CAPTURE_PIXELS logged) on its own.
@@ -3699,7 +3807,6 @@ std::vector<uint8_t> Readback(Image& img, VkImageAspectFlags aspect, uint32_t mi
     uint32_t bytesPerTexel)
 {
     EndPass();
-    VkCommandBuffer cmd = Dev().Cmd();
     const VkDeviceSize size = VkDeviceSize(w) * h * bytesPerTexel;
     VkBufferCreateInfo bci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
     bci.size = size;
@@ -3719,7 +3826,9 @@ std::vector<uint8_t> Readback(Image& img, VkImageAspectFlags aspect, uint32_t mi
     VkBufferImageCopy copy{};
     copy.imageSubresource = { aspect, mip, layer, 1 };
     copy.imageExtent = { w, h, 1 };
-    vkCmdCopyImageToBuffer(cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+    rec::Record([image = img.image, buffer, copy](VkCommandBuffer cmd) {
+        vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+    });
     Dev().SubmitAndWait();
     void* data;
     VK_CHECK(vkMapMemory(Dev().Handle(), memory, 0, size, 0, &data));
@@ -3901,15 +4010,16 @@ void CaptureTarget(const PassTarget& t, const std::string& path)
         d.createView = false;
         Image tmp = Dev().CreateImage(d);
         EnsureLayout(g.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        VkCommandBuffer cmd = Dev().Cmd();
-        Dev().Transition(cmd, tmp, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        Transition(tmp, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkImageBlit blit{};
         blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, t.mip, t.layer, 1 };
         blit.srcOffsets[1] = { int32_t(w), int32_t(h), 1 };
         blit.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
         blit.dstOffsets[1] = { int32_t(w), int32_t(h), 1 };
-        vkCmdBlitImage(cmd, g.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tmp.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            1, &blit, VK_FILTER_NEAREST);
+        rec::Record([src = g.image.image, dst = tmp.image, blit](VkCommandBuffer cmd) {
+            vkCmdBlitImage(cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                VK_FILTER_NEAREST);
+        });
         rgba = Readback(tmp, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, w, h, 4);
         Dev().DestroyImage(tmp);
         for (size_t i = 3; i < rgba.size(); i += 4)
@@ -4233,9 +4343,14 @@ void Init(const std::string& shaderCacheDir)
     if (gRenderScale != 1.0f)
         dtlog::Important("[gpu] internal resolution %ux%u (%.2fx the game's 1280x720)\n", uint32_t(std::lround(1280 * gRenderScale)),
                          uint32_t(std::lround(720 * gRenderScale)), gRenderScale);
+    // Recording runs on a thread of its own; every submit first closes the open rendering pass and waits for it.
+    rec::Start(true);
+    GetDevice().SetBeforeSubmit([] {
+        EndPass();
+        rec::Drain();
+    });
     CreateLayouts();
     LoadPipelineCache();
-    GetDevice().SetBeforeSubmit(EndPass);
     gActive = true;
     if (!gCacheDir.empty() && !gNoCull)
         std::thread(Precompile).detach();
@@ -4257,6 +4372,7 @@ void Shutdown()
     // Another thread may be mid-draw: wait for it briefly, then let the GPU finish.
     if (gMutex.try_lock_for(std::chrono::seconds(2)))
     {
+        rec::Drain();
         vkDeviceWaitIdle(Dev().Handle());
         SavePipelineCache(true);
     }
@@ -4310,9 +4426,11 @@ void ClearColor(uint32_t colorBuffer, float r, float g, float b, float a)
     const VkImageSubresourceRange range{ VK_IMAGE_ASPECT_COLOR_BIT, std::min(cb.viewMip, gs->levels - 1), 1, first,
         std::clamp(cb.viewNumSlices, 1u, layers - first) };
     GpuMarkHere("clear", gs->addr, gs->width, gs->height);
-    vkCmdClearColorImage(Dev().Cmd(), gs->image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &c, 1, &range);
+    rec::Record([image = gs->image.image, c, range](VkCommandBuffer cmd) {
+        vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &c, 1, &range);
+    });
     // Order this write before the next one into the image (a clear of another slice, say).
-    Dev().Transition(Dev().Cmd(), gs->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    Transition(gs->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     MarkWritten(*gs);
 }
 
@@ -4337,9 +4455,11 @@ void ClearDepthStencil(uint32_t depthBuffer, float depth, uint8_t stencil, uint3
     const VkImageSubresourceRange range{ aspect, std::min(db.viewMip, gs->levels - 1), 1, first,
         std::clamp(db.viewNumSlices, 1u, gs->depth - first) };
     GpuMarkHere("clear depth", gs->addr, gs->width, gs->height);
-    vkCmdClearDepthStencilImage(Dev().Cmd(), gs->image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &range);
+    rec::Record([image = gs->image.image, value, range](VkCommandBuffer cmd) {
+        vkCmdClearDepthStencilImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &range);
+    });
     // Order this write before the next one into the image (a clear of another slice, say).
-    Dev().Transition(Dev().Cmd(), gs->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    Transition(gs->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     MarkWritten(*gs);
 }
 
@@ -4457,7 +4577,6 @@ void CopySurface(uint32_t srcAddr, uint32_t srcLevel, uint32_t srcSlice, uint32_
     const uint32_t dw = std::max(1u, dst->width >> dMip), dh = std::max(1u, dst->height >> dMip);
     EnsureLayout(src->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     EnsureLayout(dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkCommandBuffer cmd = Dev().Cmd();
     const VkImageSubresourceLayers sl{ src->image.aspect, sMip, src->is3D ? 0 : std::min(srcSlice, src->depth - 1), 1 };
     const VkImageSubresourceLayers dl{ dst->image.aspect, dMip, dst->is3D ? 0 : std::min(dstSlice, dst->depth - 1), 1 };
     const int32_t sz = src->is3D ? int32_t(srcSlice) : 0, dz = dst->is3D ? int32_t(dstSlice) : 0;
@@ -4476,8 +4595,9 @@ void CopySurface(uint32_t srcAddr, uint32_t srcLevel, uint32_t srcSlice, uint32_
         c.srcSubresource = sl, c.dstSubresource = dl;
         c.srcOffset = { 0, 0, sz }, c.dstOffset = { 0, 0, dz };
         c.extent = { sw, sh, 1 };
-        vkCmdCopyImage(cmd, src->image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->image.image,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        rec::Record([s = src->image.image, d = dst->image.image, c](VkCommandBuffer cmd) {
+            vkCmdCopyImage(cmd, s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        });
     }
     else if (!src->isDepth && (Dev().FormatFeatures(src->format) & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
         (Dev().FormatFeatures(dst->format) & VK_FORMAT_FEATURE_BLIT_DST_BIT) &&
@@ -4491,8 +4611,10 @@ void CopySurface(uint32_t srcAddr, uint32_t srcLevel, uint32_t srcSlice, uint32_
         bl.srcSubresource = sl, bl.dstSubresource = dl;
         bl.srcOffsets[0] = { 0, 0, sz }, bl.srcOffsets[1] = { int32_t(sw), int32_t(sh), sz + 1 };
         bl.dstOffsets[0] = { 0, 0, dz }, bl.dstOffsets[1] = { int32_t(dw), int32_t(dh), dz + 1 };
-        vkCmdBlitImage(cmd, src->image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->image.image,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+        rec::Record([s = src->image.image, d = dst->image.image, bl, linear](VkCommandBuffer cmd) {
+            vkCmdBlitImage(cmd, s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl,
+                linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+        });
     }
     else
     {
@@ -4501,7 +4623,7 @@ void CopySurface(uint32_t srcAddr, uint32_t srcLevel, uint32_t srcSlice, uint32_
         return;
     }
     // Order this write before the next one into the image (copies into each cube face, say).
-    Dev().Transition(cmd, dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    Transition(dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     markWritten();
 }
 
@@ -4533,17 +4655,20 @@ void ConvertDepthBuffer(uint32_t depthBuffer, uint32_t dstSurface, uint32_t leve
     EnsureScratch(bytes);
     EnsureLayout(src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     EnsureLayout(dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkCommandBuffer cmd = Dev().Cmd();
     VkBufferImageCopy copy{};
     copy.imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, srcMip, std::min(db.viewFirstSlice, src.depth - 1), 1 };
     copy.imageExtent = { w, h, 1 };
-    vkCmdCopyImageToBuffer(cmd, src.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, gScratch, 1, &copy);
-    ScratchBarrier(cmd, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    rec::Record([image = src.image.image, scratch = gScratch, copy](VkCommandBuffer cmd) {
+        vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, scratch, 1, &copy);
+    });
+    ScratchBarrier(VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
     copy.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, dstMip, std::min(slice, dst->depth - 1), 1 };
-    vkCmdCopyBufferToImage(cmd, gScratch, dst->image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-    Dev().Transition(cmd, dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);  // before the next write into it
+    rec::Record([image = dst->image.image, scratch = gScratch, copy](VkCommandBuffer cmd) {
+        vkCmdCopyBufferToImage(cmd, scratch, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    });
+    Transition(dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);  // before the next write into it
     // The next user of the scratch buffer writes it: order that after this copy-in.
-    ScratchBarrier(cmd, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    ScratchBarrier(VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
     MarkWritten(*dst);
 }
 
@@ -4740,7 +4865,9 @@ void BeginQuery(uint32_t addr, uint64_t issue)
         gQueryFrame = Dev().FrameIndex();
         ResolvePending(true, Dev().Slot());
         EndPass();
-        vkCmdResetQueryPool(Dev().Cmd(), gQueryPool, Dev().Slot() * QueriesPerSlot, QueriesPerSlot);
+        rec::Record([pool = gQueryPool, first = Dev().Slot() * QueriesPerSlot](VkCommandBuffer cmd) {
+            vkCmdResetQueryPool(cmd, pool, first, QueriesPerSlot);
+        });
         gQueryNext = 0;
     }
     gOpenQuery = {};
@@ -4931,15 +5058,16 @@ void CopyColorBufferToScanBuffer(uint32_t colorBuffer, uint32_t target)
         gScan = Dev().CreateImage(w, h, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     }
     EnsureLayout(gs->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    VkCommandBuffer cmd = Dev().Cmd();
-    Dev().Transition(cmd, gScan, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    Transition(gScan, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkImageBlit blit{};
     blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mip, gs->is3D ? 0 : std::min(cb.viewFirstSlice, gs->depth - 1), 1 };
     blit.srcOffsets[1] = { int32_t(w), int32_t(h), 1 };
     blit.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
     blit.dstOffsets[1] = { int32_t(w), int32_t(h), 1 };
-    vkCmdBlitImage(cmd, gs->image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, gScan.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        1, &blit, VK_FILTER_NEAREST);
+    rec::Record([src = gs->image.image, dst = gScan.image, blit](VkCommandBuffer cmd) {
+        vkCmdBlitImage(cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+            VK_FILTER_NEAREST);
+    });
 }
 
 void Swap(uint64_t frame)
@@ -5107,6 +5235,12 @@ void Swap(uint64_t frame)
                 gCacheRanges.Size(), gCacheRanges.LargeSize(), gVertexCache.size(), gIndexCache.size(),
                 (unsigned long long)(gCacheTotal >> 20), (unsigned long long)gStats.cacheEvictions,
                 (unsigned long long)gStats.relocated);
+            if (rec::Threaded())
+            {
+                const rec::Stats r = rec::TakeStats();
+                dtlog::Important("[gpu-stats]   recorder per frame: busy %.2f ms, %.0f entries, %.1f wake-ups; draw thread waited %.2f ms\n",
+                    r.busyMs / n, double(r.entries) / n, double(r.wakes) / n, r.drainMs / n);
+            }
             std::string snaps;
             for (auto [key, count] : gStats.snapshotsBySurface)
                 if (count >= StatsInterval)
@@ -5162,8 +5296,11 @@ void Swap(uint64_t frame)
         SaveUserScreenshot(frame);
     GpuMarkHere("present");
     if (gTimestamps && gTimestampSlots[Dev().Slot()].active)
-        vkCmdWriteTimestamp(Dev().Cmd(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gTimestamps, Dev().Slot() * TimestampsPerSlot + 1);
+        rec::Record([pool = gTimestamps, query = Dev().Slot() * TimestampsPerSlot + 1](VkCommandBuffer cmd) {
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, query);
+        });
     PhaseTimer present;
+    rec::Drain();  // Present records into and ends the command buffer
     Dev().Present(gScan.image ? &gScan : nullptr);
     present.Lap(gStats.tPresent);
     BeginGpuTiming();
