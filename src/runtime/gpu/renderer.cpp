@@ -380,6 +380,7 @@ struct ShaderModule
     VkShaderModule module = VK_NULL_HANDLE;
     uint32_t textureMask = 0, outputMask = 0, bufferMask = 0;
     std::string error;
+    bool remembered = false;  // its program is in programs.bin (GetShader saves it on first use otherwise)
 };
 
 // The renderer's lock: every renderer call takes it (about 20,000 times a frame, nearly always the GPU thread, so
@@ -834,7 +835,15 @@ void RecordPipeline(const std::vector<uint32_t>& key, const PipelineDesc& d)
     fwrite(&d, sizeof(d), 1, f);
     fclose(f);
 }
-VkDescriptorPool gPools[2] = {};
+// Descriptor pools per frame slot: the first is made at startup; a frame with more draws than a pool holds (loading a
+// level can put thousands in one frame) takes another, and the slot keeps them for later frames.
+struct PoolSlot
+{
+    std::vector<VkDescriptorPool> pools;
+    size_t current = 0;
+    uint64_t frame = 0;  // (for the log)
+};
+PoolSlot gPools[2];
 uint64_t gPoolFrame = ~0ull;
 Image gDummy[4];  // per shader::TexDim: 2D, 3D, cube, 2D array
 Image gScan;
@@ -2151,6 +2160,7 @@ ShaderModule BuildShader(const shader::Request& req, uint64_t hash, std::vector<
     const std::string path = gCacheDir.empty() ? "" : gCacheDir + "/" + name;
     const std::string what = std::string(req.stage == shader::Stage::Vertex ? "vertex" : "pixel") + " shader " + name;
     ShaderModule m;
+    m.remembered = true;
     shader::Result r;
     if (!path.empty() && !ReadShaderCache(path, r))
         r = {};
@@ -2182,7 +2192,14 @@ const ShaderModule& GetShader(const shader::Request& req, uint64_t hash)
 {
     auto it = gShaders.find(hash);
     if (it != gShaders.end())
+    {
+        // Made by Precompile from the SPIR-V cache: its program may never have reached programs.bin (shaders cached
+        // before the library existed), and without it the next translator or renderer change could not rebuild the
+        // pipelines that use it. Saved on first use.
+        if (!it->second.remembered)
+            programs::Remember(hash, req), it->second.remembered = true;
         return it->second;
+    }
     const auto compileStart = std::chrono::steady_clock::now();
     std::vector<std::string> reports;
     ShaderModule& m = gShaders[hash] = BuildShader(req, hash, reports);
@@ -2351,6 +2368,23 @@ bool AsyncAllowed(const State& st)
     return false;
 }
 
+// Room for SetsPerPool draws: each set has 2 constant buffers and, per texture slot, a pixel and a vertex texture and a
+// vertex buffer (CreateLayouts).
+VkDescriptorPool CreateDescriptorPool()
+{
+    constexpr uint32_t SetsPerPool = 4096;
+    const VkDescriptorPoolSize sizes[] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 * SetsPerPool },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * shader::MaxTextures * SetsPerPool },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, shader::MaxTextures * SetsPerPool } };
+    VkDescriptorPoolCreateInfo dci{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dci.maxSets = SetsPerPool;
+    dci.poolSizeCount = uint32_t(std::size(sizes));
+    dci.pPoolSizes = sizes;
+    VkDescriptorPool pool;
+    VK_CHECK(vkCreateDescriptorPool(Dev().Handle(), &dci, nullptr, &pool));
+    return pool;
+}
+
 void CreateLayouts()
 {
     std::vector<VkDescriptorSetLayoutBinding> bindings;
@@ -2373,16 +2407,8 @@ void CreateLayouts()
     pci.setLayoutCount = 1;
     pci.pSetLayouts = &gSetLayout;
     VK_CHECK(vkCreatePipelineLayout(Dev().Handle(), &pci, nullptr, &gPipelineLayout));
-    for (auto& pool : gPools)
-    {
-        const VkDescriptorPoolSize sizes[] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16384 },
-            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 65536 }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192 } };
-        VkDescriptorPoolCreateInfo dci{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-        dci.maxSets = 8192;
-        dci.poolSizeCount = uint32_t(std::size(sizes));
-        dci.pPoolSizes = sizes;
-        VK_CHECK(vkCreateDescriptorPool(Dev().Handle(), &dci, nullptr, &pool));
-    }
+    for (PoolSlot& slot : gPools)
+        slot.pools.push_back(CreateDescriptorPool());
     // Black stand-ins for textures that are missing or cannot be sampled, one per image type a shader can declare.
     for (int i = 0; i < 4; i++)
     {
@@ -2414,17 +2440,47 @@ void CreateLayouts()
     }
 }
 
-VkDescriptorPool CurrentPool()
+// This frame's pool slot, its pools reset when the frame is new. (On the renderer's thread; the recorder allocates from
+// the slot, and every submit drains it before the frame index moves on.)
+PoolSlot* CurrentPool()
 {
     const uint64_t f = Dev().FrameIndex();
-    VkDescriptorPool pool = gPools[f % 2];
+    PoolSlot& slot = gPools[f % 2];
     if (gPoolFrame != f)
     {
         // The device waited for this frame slot's previous use before handing it out again.
-        VK_CHECK(vkResetDescriptorPool(Dev().Handle(), pool, 0));
+        for (size_t i = 0; i <= slot.current && i < slot.pools.size(); i++)
+            VK_CHECK(vkResetDescriptorPool(Dev().Handle(), slot.pools[i], 0));
+        slot.current = 0;
+        slot.frame = f;
         gPoolFrame = f;
     }
-    return pool;
+    return &slot;
+}
+
+// A descriptor set for a draw (on the recorder's thread): from the frame slot's current pool, or its next one when that
+// is full.
+VkDescriptorSet AllocateSet(PoolSlot& slot, VkDescriptorSetLayout setLayout)
+{
+    VkDescriptorSetAllocateInfo dai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    dai.descriptorSetCount = 1;
+    dai.pSetLayouts = &setLayout;
+    for (;;)
+    {
+        dai.descriptorPool = slot.pools[slot.current];
+        VkDescriptorSet set;
+        const VkResult r = vkAllocateDescriptorSets(Dev().Handle(), &dai, &set);
+        if (r == VK_SUCCESS)
+            return set;
+        if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL)
+            VK_CHECK(r);
+        if (++slot.current == slot.pools.size())
+        {
+            slot.pools.push_back(CreateDescriptorPool());
+            dtlog::Important("[gpu] frame %llu needed descriptor pool %zu\n", (unsigned long long)slot.frame,
+                slot.pools.size());
+        }
+    }
 }
 
 VkPrimitiveTopology Topology(uint32_t mode, bool& quads)
@@ -3402,7 +3458,7 @@ void DoDraw(uint32_t mode, uint32_t count, uint32_t indexType, uint32_t indices,
 
     timer.Lap(gStats.tPipeline);
     // ---- descriptors (allocated and written by the recorder, with the draw) ----
-    const VkDescriptorPool pool = CurrentPool();
+    PoolSlot* const pool = CurrentPool();
 
     timer.Lap(gStats.tDescriptors);
     // ---- render ----
@@ -3501,7 +3557,7 @@ void DoDraw(uint32_t mode, uint32_t count, uint32_t indexType, uint32_t indices,
     // state that changed, draw.
     struct DrawOp
     {
-        VkDescriptorPool pool;
+        PoolSlot* pool;
         VkPipeline pipeline;  // null: already bound
         uint32_t vtxMask, textureMask[2], vertexBindCount, dynamic;
         VkDescriptorBufferInfo constants[2];
@@ -3722,12 +3778,7 @@ void DoDraw(uint32_t mode, uint32_t count, uint32_t indexType, uint32_t indices,
     op.indexBuffer = indexBuffer, op.indexOffset = indexOffset, op.indexType = vkIndexType;
     op.count = drawCount, op.instances = std::max(1u, instances), op.firstVertex = drawFirstVertex, op.baseVertex = vertexOffset;
     rec::Record([op, layout = gPipelineLayout, setLayout = gSetLayout](VkCommandBuffer cmd) {
-        VkDescriptorSetAllocateInfo dai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-        dai.descriptorPool = op.pool;
-        dai.descriptorSetCount = 1;
-        dai.pSetLayouts = &setLayout;
-        VkDescriptorSet set;
-        VK_CHECK(vkAllocateDescriptorSets(Dev().Handle(), &dai, &set));
+        const VkDescriptorSet set = AllocateSet(*op.pool, setLayout);
         VkWriteDescriptorSet writes[2 + 16 + 32];
         uint32_t n = 0;
         for (int stage = 0; stage < 2; stage++)
@@ -4691,6 +4742,7 @@ void SetScissor(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 void RelocateSurfaces(uint32_t dst, uint32_t src, uint32_t bytes)
 {
     std::lock_guard lock(gMutex);
+    EndPass();  // a surface the open pass renders to may be retired below (an alias at the destination)
     const uint64_t end = uint64_t(src) + bytes;
     auto inside = [&](uint32_t addr, uint32_t size) { return addr >= src && uint64_t(addr) + std::max(size, 1u) <= end; };
     // GPU-written surfaces wholly inside the source: their data exists only in their images. Taken out first, so that
@@ -4861,13 +4913,21 @@ void BeginQuery(uint32_t addr, uint64_t issue)
     if (gQueryFrame != Dev().FrameIndex())
     {
         // A new frame on this slot: its queries from two frames ago are done (BeginFrame waited for them); read any the
-        // game has not asked for, then reset the slot's range (outside a pass).
+        // game has not asked for, then reset the slot's range. From the CPU where the device can: a reset recorded in
+        // the command buffer leaves each query "available" with its old count until the GPU runs it, so the polls after
+        // an early submit (ResolvePending without waiting) could take a count from two frames ago as this one's, and
+        // objects popped in and out.
         gQueryFrame = Dev().FrameIndex();
         ResolvePending(true, Dev().Slot());
-        EndPass();
-        rec::Record([pool = gQueryPool, first = Dev().Slot() * QueriesPerSlot](VkCommandBuffer cmd) {
-            vkCmdResetQueryPool(cmd, pool, first, QueriesPerSlot);
-        });
+        if (Dev().HostQueryReset())
+            vkResetQueryPool(Dev().Handle(), gQueryPool, Dev().Slot() * QueriesPerSlot, QueriesPerSlot);
+        else
+        {
+            EndPass();
+            rec::Record([pool = gQueryPool, first = Dev().Slot() * QueriesPerSlot](VkCommandBuffer cmd) {
+                vkCmdResetQueryPool(cmd, pool, first, QueriesPerSlot);
+            });
+        }
         gQueryNext = 0;
     }
     gOpenQuery = {};
