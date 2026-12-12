@@ -150,9 +150,10 @@ private:
         return false;
     }
 
-    uint32_t FunctionVar(uint32_t type, const char* name)
+    uint32_t FunctionVar(uint32_t type, const char* name, uint32_t initializer = 0)
     {
-        const uint32_t v = b.Emit(OpVariable, b.Pointer(Function, type), { Function });
+        const uint32_t v = initializer ? b.Emit(OpVariable, b.Pointer(Function, type), { Function, initializer })
+                                       : b.Emit(OpVariable, b.Pointer(Function, type), { Function });
         b.Name(v, name);
         return v;
     }
@@ -184,7 +185,7 @@ private:
             gprs = FunctionVar(b.Array(tVec4, 128), "R");
         else
             for (uint32_t i = 0; i < 128; i++)
-                gprVars[i] = FunctionVar(tVec4, "R");
+                gprVars[i] = FunctionVar(tVec4, "R", ZeroRegisters() ? b.ConstVec4(0, 0, 0, 0) : 0);
         if (req.stage == Stage::Pixel && req.debugGpr >= 0)
             debugVar = FunctionVar(tVec4, "debug");
         vAr = FunctionVar(b.Array(tInt, 4), "AR");
@@ -216,6 +217,10 @@ private:
         }
         for (uint32_t c = 0; c < 4; c++)
             b.EmitNoResult(OpStore, { ElemPtr(vAr, b.ConstI(int32_t(c))), b.ConstI(0) });
+        // Registers start at zero where SetZeroRegisters asks for it (see there).
+        if (gprs && ZeroRegisters())
+            for (uint32_t i = 0; i < 128; i++)
+                StoreGpr(i, b.ConstVec4(0, 0, 0, 0));
         b.EmitNoResult(OpStore, { vAl, b.ConstI(0) });
         b.EmitNoResult(OpStore, { vPred, b.ConstBool(false) });
         if (flow)
@@ -1513,6 +1518,13 @@ private:
     }
 };
 } // namespace
+
+namespace
+{
+bool gZeroRegisters = false;
+}
+void SetZeroRegisters(bool on) { gZeroRegisters = on; }
+bool ZeroRegisters() { return gZeroRegisters; }
 
 Result Translate(const Request& request)
 {

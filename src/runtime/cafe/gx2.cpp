@@ -233,6 +233,10 @@ void GX2SwapScanBuffers()
         gFirstSwap = now;
     gFrames++;
     trace::NoteFrame();
+    // DT_TEST_CRASH=<frame> (testing): an access violation at that frame, to check what a crash looks like to a player.
+    static const uint64_t crashAt = getenv("DT_TEST_CRASH") ? strtoull(getenv("DT_TEST_CRASH"), nullptr, 10) : 0;
+    if (crashAt && gFrames == crashAt)
+        *static_cast<volatile int*>(nullptr) = 1;
     if (gFrames % 300 == 0 && gQueryBegins.load(std::memory_order_relaxed))
         dtlog::Important("[gx2] %.1f occlusion queries a frame\n", gQueryBegins.exchange(0) / 300.0);
     gLastSwap = now;

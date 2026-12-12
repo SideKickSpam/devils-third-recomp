@@ -342,6 +342,13 @@ void StartSampler(const std::string& path, const std::vector<std::string>& threa
     dtlog::Important("[sample] sampling %zu thread name(s) into %s\n", threads.size(), path.c_str());
 }
 
+namespace
+{
+void (*gStopNotice)(const char* reason) = nullptr;
+}
+
+void SetStopNotice(void (*notice)(const char* reason)) { gStopNotice = notice; }
+
 void Stop(int code, const char* fmt, ...)
 {
     if (gStopping.exchange(true))
@@ -376,6 +383,8 @@ void Stop(int code, const char* fmt, ...)
     host::audio::Close();
     dtlog::Flush();
     fflush(stdout);
+    if (gStopNotice)
+        gStopNotice(reason);
     std::_Exit(code);
 }
 } // namespace trace

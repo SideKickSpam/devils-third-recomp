@@ -32,6 +32,11 @@ double ThreadCpuSeconds();
 
 // Run the calling thread below normal priority (background work that must not take time from the game).
 void LowerCurrentThreadPriority();
+// Minimise this process's window if it is in front (before a message box: exclusive fullscreen would hide it).
+void MinimizeOwnWindow();
+// An error box that also works from a crash handler (Windows: MessageBoxW, topmost). False if this platform has none
+// (the caller then uses SDL's).
+bool ErrorBox(const char* title, const char* text);
 
 // Make short sleeps accurate. Windows rounds Sleep and timed waits up to its timer tick (15.6 ms by
 // default), which slows down guest code that sleeps for a fraction of a frame in a loop.

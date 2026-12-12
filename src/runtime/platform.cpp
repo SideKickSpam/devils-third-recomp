@@ -67,6 +67,23 @@ void InstallQuitSignals(void (*quit)(const char* reason))
 void UsePreciseTimers() { timeBeginPeriod(1); }
 
 void LowerCurrentThreadPriority() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
+bool ErrorBox(const char* title, const char* text)
+{
+    auto wide = [](const char* s) {
+        std::wstring w(size_t(MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0)), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s, -1, w.data(), int(w.size()));
+        return w;
+    };
+    MessageBoxW(nullptr, wide(text).c_str(), wide(title).c_str(), MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
+    return true;
+}
+void MinimizeOwnWindow()
+{
+    HWND fg = GetForegroundWindow();
+    DWORD pid = 0;
+    if (fg && GetWindowThreadProcessId(fg, &pid) && pid == GetCurrentProcessId())
+        ShowWindowAsync(fg, SW_MINIMIZE);
+}
 
 double ThreadCpuSeconds()
 {
@@ -324,6 +341,8 @@ int64_t FileSize(FILE* f)
 void UsePreciseTimers() {}
 
 void LowerCurrentThreadPriority() { setpriority(PRIO_PROCESS, 0, 5); }  // Linux: per-thread nice value
+void MinimizeOwnWindow() {}
+bool ErrorBox(const char*, const char*) { return false; }
 
 double ThreadCpuSeconds()
 {

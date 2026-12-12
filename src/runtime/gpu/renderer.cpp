@@ -834,8 +834,25 @@ void RecordPipeline(const std::vector<uint32_t>& key, const PipelineDesc& d)
     fwrite(&d, sizeof(d), 1, f);
     fclose(f);
 }
-VkDescriptorPool gPools[2] = {};
+// Descriptor pools, a growing chain per frame slot: when one is full (VK_ERROR_OUT_OF_POOL_MEMORY: Intel's and AMD's
+// drivers enforce a pool's sizes exactly, NVIDIA's let it pass) the next one is used, made on first need. A slot's pools
+// are reset together when the slot comes round again. Only the recorder allocates (the drawing thread in serial mode),
+// and the reset happens on the drawing thread while the recorder is idle (after Present's drain).
+// What each pool holds (DT_TEST_SMALL_POOLS: 1/128 of it, so tests on drivers that never refuse exercise the chain).
+struct PoolSizes
+{
+    uint32_t sets, uniforms, images, storage;
+};
+const PoolSizes kPoolSizes = getenv("DT_TEST_SMALL_POOLS") ? PoolSizes{ 64, 128, 512, 64 } : PoolSizes{ 8192, 16384, 65536, 8192 };
+struct PoolChain
+{
+    std::vector<VkDescriptorPool> pools;
+    size_t current = 0;
+    PoolSizes used{};  // in the current pool: the chain moves on before a pool's declared sizes would be passed
+};
+PoolChain gPoolChains[2];
 uint64_t gPoolFrame = ~0ull;
+uint32_t gPoolSlot = 0;
 Image gDummy[4];  // per shader::TexDim: 2D, 3D, cube, 2D array
 Image gScan;
 VkBuffer gScratch = VK_NULL_HANDLE;  // device-local staging for image copies through memory (EnsureScratch)
@@ -2351,6 +2368,20 @@ bool AsyncAllowed(const State& st)
     return false;
 }
 
+// One descriptor pool: room for 8,192 draws' sets at an average of 8 textures each (more chain on, see PoolChain).
+VkDescriptorPool NewDescriptorPool()
+{
+    const VkDescriptorPoolSize sizes[] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kPoolSizes.uniforms },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kPoolSizes.images }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kPoolSizes.storage } };
+    VkDescriptorPoolCreateInfo dci{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dci.maxSets = kPoolSizes.sets;
+    dci.poolSizeCount = uint32_t(std::size(sizes));
+    dci.pPoolSizes = sizes;
+    VkDescriptorPool pool;
+    VK_CHECK(vkCreateDescriptorPool(Dev().Handle(), &dci, nullptr, &pool));
+    return pool;
+}
+
 void CreateLayouts()
 {
     std::vector<VkDescriptorSetLayoutBinding> bindings;
@@ -2373,16 +2404,8 @@ void CreateLayouts()
     pci.setLayoutCount = 1;
     pci.pSetLayouts = &gSetLayout;
     VK_CHECK(vkCreatePipelineLayout(Dev().Handle(), &pci, nullptr, &gPipelineLayout));
-    for (auto& pool : gPools)
-    {
-        const VkDescriptorPoolSize sizes[] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16384 },
-            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 65536 }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192 } };
-        VkDescriptorPoolCreateInfo dci{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-        dci.maxSets = 8192;
-        dci.poolSizeCount = uint32_t(std::size(sizes));
-        dci.pPoolSizes = sizes;
-        VK_CHECK(vkCreateDescriptorPool(Dev().Handle(), &dci, nullptr, &pool));
-    }
+    for (PoolChain& chain : gPoolChains)
+        chain.pools.push_back(NewDescriptorPool());
     // Black stand-ins for textures that are missing or cannot be sampled, one per image type a shader can declare.
     for (int i = 0; i < 4; i++)
     {
@@ -2414,17 +2437,58 @@ void CreateLayouts()
     }
 }
 
-VkDescriptorPool CurrentPool()
+// The frame slot whose pools this frame's draws allocate from; on a new frame its pools are reset (the device waited
+// for the slot's previous use before handing it out again).
+uint32_t CurrentPoolSlot()
 {
     const uint64_t f = Dev().FrameIndex();
-    VkDescriptorPool pool = gPools[f % 2];
     if (gPoolFrame != f)
     {
-        // The device waited for this frame slot's previous use before handing it out again.
-        VK_CHECK(vkResetDescriptorPool(Dev().Handle(), pool, 0));
+        gPoolSlot = uint32_t(f % 2);
+        PoolChain& chain = gPoolChains[gPoolSlot];
+        for (VkDescriptorPool pool : chain.pools)
+            VK_CHECK(vkResetDescriptorPool(Dev().Handle(), pool, 0));
+        chain.current = 0, chain.used = {};
         gPoolFrame = f;
     }
-    return pool;
+    return gPoolSlot;
+}
+
+// A descriptor set from the slot's chain (the recorder), moving on to the next pool when this set's descriptors would
+// pass the current one's sizes (or the driver says it is full).
+VkDescriptorSet AllocateSet(uint32_t slot, uint32_t images, uint32_t storage)
+{
+    PoolChain& chain = gPoolChains[slot];
+    const PoolSizes need{ 1, 2, images, storage };
+    auto fits = [&] {
+        return chain.used.sets + need.sets <= kPoolSizes.sets && chain.used.uniforms + need.uniforms <= kPoolSizes.uniforms &&
+               chain.used.images + need.images <= kPoolSizes.images && chain.used.storage + need.storage <= kPoolSizes.storage;
+    };
+    VkDescriptorSetAllocateInfo dai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    dai.descriptorSetCount = 1;
+    dai.pSetLayouts = &gSetLayout;
+    for (;;)
+    {
+        if (!fits())
+            chain.current++, chain.used = {};
+        if (chain.current == chain.pools.size())
+        {
+            chain.pools.push_back(NewDescriptorPool());
+            dtlog::Important("[gpu] descriptor pools: %zu for frame slot %u\n", chain.pools.size(), slot);
+        }
+        dai.descriptorPool = chain.pools[chain.current];
+        VkDescriptorSet set;
+        const VkResult r = vkAllocateDescriptorSets(Dev().Handle(), &dai, &set);
+        if (r == VK_SUCCESS)
+        {
+            chain.used.sets += need.sets, chain.used.uniforms += need.uniforms;
+            chain.used.images += need.images, chain.used.storage += need.storage;
+            return set;
+        }
+        if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL)
+            VK_CHECK(r);
+        chain.current++, chain.used = {};
+    }
 }
 
 VkPrimitiveTopology Topology(uint32_t mode, bool& quads)
@@ -3402,7 +3466,7 @@ void DoDraw(uint32_t mode, uint32_t count, uint32_t indexType, uint32_t indices,
 
     timer.Lap(gStats.tPipeline);
     // ---- descriptors (allocated and written by the recorder, with the draw) ----
-    const VkDescriptorPool pool = CurrentPool();
+    const uint32_t poolSlot = CurrentPoolSlot();
 
     timer.Lap(gStats.tDescriptors);
     // ---- render ----
@@ -3501,7 +3565,7 @@ void DoDraw(uint32_t mode, uint32_t count, uint32_t indexType, uint32_t indices,
     // state that changed, draw.
     struct DrawOp
     {
-        VkDescriptorPool pool;
+        uint32_t poolSlot;
         VkPipeline pipeline;  // null: already bound
         uint32_t vtxMask, textureMask[2], vertexBindCount, dynamic;
         VkDescriptorBufferInfo constants[2];
@@ -3522,7 +3586,7 @@ void DoDraw(uint32_t mode, uint32_t count, uint32_t indexType, uint32_t indices,
     };
     static_assert(std::is_trivially_copyable_v<DrawOp>);
     DrawOp op;
-    op.pool = pool;
+    op.poolSlot = poolSlot;
     op.pipeline = rec.pipeline != pipeline ? pipeline : VK_NULL_HANDLE;
     rec.pipeline = pipeline;
     op.vtxMask = vsm.bufferMask & 0xFFFF;
@@ -3721,13 +3785,9 @@ void DoDraw(uint32_t mode, uint32_t count, uint32_t indexType, uint32_t indices,
     QueryBeforeDraw();
     op.indexBuffer = indexBuffer, op.indexOffset = indexOffset, op.indexType = vkIndexType;
     op.count = drawCount, op.instances = std::max(1u, instances), op.firstVertex = drawFirstVertex, op.baseVertex = vertexOffset;
-    rec::Record([op, layout = gPipelineLayout, setLayout = gSetLayout](VkCommandBuffer cmd) {
-        VkDescriptorSetAllocateInfo dai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-        dai.descriptorPool = op.pool;
-        dai.descriptorSetCount = 1;
-        dai.pSetLayouts = &setLayout;
-        VkDescriptorSet set;
-        VK_CHECK(vkAllocateDescriptorSets(Dev().Handle(), &dai, &set));
+    rec::Record([op, layout = gPipelineLayout](VkCommandBuffer cmd) {
+        const VkDescriptorSet set = AllocateSet(op.poolSlot, uint32_t(__builtin_popcount(op.textureMask[0]) +
+            __builtin_popcount(op.textureMask[1])), uint32_t(__builtin_popcount(op.vtxMask)));
         VkWriteDescriptorSet writes[2 + 16 + 32];
         uint32_t n = 0;
         for (int stage = 0; stage < 2; stage++)
@@ -4297,13 +4357,17 @@ std::string VersionedCacheDir(const std::string& dir)
         return "";
     namespace fs = std::filesystem;
     std::error_code ec;
-    const std::string version = DT_SHADER_CACHE_VERSION;
+    // Shaders translated with zeroed registers live in their own folder ("...z"), so a PC that changes GPU vendor
+    // never mixes the two.
+    const std::string base = DT_SHADER_CACHE_VERSION;
+    const std::string version = base + (shader::ZeroRegisters() ? "z" : "");
     std::vector<fs::path> old;
     for (const fs::directory_entry& e : fs::directory_iterator(dir, ec))
     {
         const std::string name = e.path().filename().string();
-        const bool oldVersion = e.is_directory(ec) && name.size() == version.size() && name != version &&
-                                name.find_first_not_of("0123456789abcdef") == std::string::npos;
+        const std::string stem = !name.empty() && name.back() == 'z' ? name.substr(0, name.size() - 1) : name;
+        const bool oldVersion = e.is_directory(ec) && stem.size() == base.size() && stem != base &&
+                                stem.find_first_not_of("0123456789abcdef") == std::string::npos;
         const bool oldFile = e.is_regular_file(ec) && (e.path().extension() == ".spv" || name == "pipelines.bin");
         if (oldVersion || oldFile)
             old.push_back(e.path());
@@ -4327,6 +4391,13 @@ void Init(const std::string& shaderCacheDir)
     if (!GetDevice().Ready())
         return;
     gBaseCacheDir = shaderCacheDir;
+    // Zeroed shader registers everywhere but NVIDIA (DT_ZERO_REGISTERS=0/1 overrides; testing).
+    {
+        const char* z = getenv("DT_ZERO_REGISTERS");
+        const bool zero = z ? *z == '1' : Dev().Properties().vendorID != 0x10DE;
+        shader::SetZeroRegisters(zero);
+        dtlog::Important("[gpu] shader registers %s\n", zero ? "start at zero" : "left undefined (NVIDIA)");
+    }
     gCacheDir = VersionedCacheDir(shaderCacheDir);
     if (!gBaseCacheDir.empty())
         programs::Open(gBaseCacheDir + "/programs.bin");

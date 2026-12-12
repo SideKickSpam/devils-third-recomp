@@ -91,6 +91,12 @@ struct Result
 };
 
 Result Translate(const Request& request);
+// Start every GPR at zero (set once, before the first translation). Some of the game's shaders read a register before
+// writing it (or only some of its components); SPIR-V leaves an unwritten variable undefined. NVIDIA's compiler gave 0,
+// AMD's gave garbage (issue #2: saturated yellow patches on an RX 7800 XT). On by default except on NVIDIA, where it
+// costs ~5% GPU time and is not needed.
+void SetZeroRegisters(bool on);
+bool ZeroRegisters();
 
 // Stable 64-bit hash of a request (program bytes plus everything that changes the output), for caching.
 uint64_t Hash(const Request& request);

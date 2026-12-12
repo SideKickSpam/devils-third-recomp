@@ -317,6 +317,29 @@ int main(int argc, char** argv)
     if (!settings::Loaded())
         settings::Load();
     StartSessionLogs(frameCsvGiven, argc, argv);
+    // Players' runs (an installed release, or double-clicked): a crash, a fatal graphics error or a hang says so in a
+    // box with where the logs are, instead of the window just closing. Scripted runs exit as before.
+    if (doubleClicked || installed)
+    {
+        static const std::string sessions = [] {
+            const auto p = (std::filesystem::u8path(settings::Directory().empty() ? "." : settings::Directory()) / "sessions").u8string();
+            return std::string(p.begin(), p.end());
+        }();
+        static const std::string mainLog = [&] {
+            std::error_code ec;
+            const auto p = std::filesystem::absolute(std::filesystem::u8path((installed ? dataDir : std::string("build")) + "/dt_port.log"), ec)
+                               .make_preferred().u8string();
+            return std::string(p.begin(), p.end());
+        }();
+        trace::SetStopNotice([](const char* reason) {
+            platform::MinimizeOwnWindow();
+            const std::string text = std::string("Devil's Third stopped unexpectedly:\n\n") + reason +
+                "\n\nPlease report it at github.com/SideKickSpam/devils-third-recomp/issues and attach the newest .log "
+                "file from\n" + sessions + "\nand\n" + mainLog;
+            if (!platform::ErrorBox("Devil's Third", text.c_str()))
+                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Devil's Third", text.c_str(), nullptr);
+        });
+    }
     // cpu.cores: all (default), performance or efficiency (hybrid CPUs; for measurements).
     dtlog::Important("[dt-port] cpu: %s\n", platform::RestrictCores(settings::Get("cpu.cores", "all")).c_str());
     for (uint64_t f : captureFrames)
