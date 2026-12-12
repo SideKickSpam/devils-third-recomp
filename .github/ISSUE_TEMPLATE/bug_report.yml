@@ -1,0 +1,98 @@
+name: Bug report
+description: The game crashes, closes, freezes, looks wrong or behaves differently from the Wii U version.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a problem! The logs below are the most useful part: they usually show
+        the cause straight away.
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you saw, and what you expected instead. If the game showed an error box, paste its text here.
+      placeholder: "Example: the game closed without a message during the first fight after leaving the cell."
+    validations:
+      required: true
+
+  - type: input
+    id: where
+    attributes:
+      label: Where in the game?
+      description: Mission, area or menu, and what you were doing.
+      placeholder: "Example: Mission 1, the fight after leaving the cell block"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: often
+    attributes:
+      label: How often does it happen?
+      options:
+        - Every time at the same spot
+        - Sometimes
+        - Happened once
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: dt-port version
+      description: It is in the name of the file you downloaded, for example `dt-port-v0.2.2-windows-x64.zip`.
+      placeholder: v0.2.2
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux
+    validations:
+      required: true
+
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card
+      description: For example NVIDIA RTX 3060, AMD RX 7800 XT, Intel Iris Xe. On Linux, please also name your distribution.
+    validations:
+      required: true
+
+  - type: input
+    id: settings
+    attributes:
+      label: Graphics settings
+      description: From the in-game settings page (F1), Graphics tab, if you changed them. Leave empty if you never did.
+      placeholder: "Example: 1440p, shadows Ultra, frame rate Unlimited"
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Please attach (drag the files into this box) **both** of these, from right after the problem happened:
+
+        **Windows** (paste the folder path into File Explorer's address bar):
+        1. The newest `.log` file in `%APPDATA%\dt-port\sessions\`
+        2. `%LOCALAPPDATA%\dt-port\dt_port.log`
+
+        **Linux:**
+        1. The newest `.log` file in `~/.local/share/dt-port/sessions/`
+        2. `~/.local/share/dt-port/dt_port.log`
+    validations:
+      required: true
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots (optional)
+      description: |
+        For something that looks wrong, a screenshot helps a lot. Pressing **F12** in the game saves one and also records
+        where you are standing in the log.
