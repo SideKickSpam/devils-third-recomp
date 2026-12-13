@@ -9,6 +9,7 @@
 #include "audio.h"
 #include "bindings.h"
 #include "input.h"
+#include "minimap.h"
 #include "menu.h"
 #include "../gpu/overlay.h"
 
@@ -288,6 +289,21 @@ void WindowThread(const char* title)
         // The Controls tab waiting for a key or button to bind takes it first.
         if (bindings::CaptureEvent(e))
             continue;
+        // M turns the minimap on and off in gameplay, unless the player has bound M to something.
+        if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.scancode == SDL_SCANCODE_M && !menu::IsOpen() &&
+            game_ui::Current() == game_ui::State::Gameplay)
+        {
+            bool bound = false;
+            if (const auto table = bindings::Current())
+                for (const bindings::Binding& b : *table)
+                    for (uint32_t k : b.keys)
+                        bound |= k == bindings::Make(bindings::Key, SDL_SCANCODE_M);
+            if (!bound)
+            {
+                minimap::Toggle();
+                continue;
+            }
+        }
         // F1 opens and closes the settings menu; Escape closes it.
         if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat &&
             (e.key.key == SDLK_F1 || (e.key.key == SDLK_ESCAPE && menu::IsOpen())))

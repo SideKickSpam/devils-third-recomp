@@ -10,6 +10,7 @@
 #include "trace.h"
 #include "ue3.h"
 #include "cafe/gx2.h"
+#include "host/minimap.h"
 #include "host/menu.h"
 #include "host/button_text.h"
 #include "host/prompts.h"
@@ -45,6 +46,13 @@ constexpr uint32_t UGFxMoviePlayer_Load = 0x03A5D744;   // (this, const FString&
 constexpr uint32_t UGFxMoviePlayer_Start = 0x03A608BC;  // (this, unsigned): opens the movie (loading it on first use)
 constexpr uint32_t UGFxMoviePlayer_Close = 0x03A5D390;  // (this, unsigned unload)
 constexpr uint32_t FFullScreenMovieBink_BinkDecodeFrame = 0x022E6B58;  // each frame of a full-screen Bink movie
+// Whether the playing movie may be skipped now: among the engine's conditions (playing, past loading, a short delay), the
+// player's progress (+0x1D8: the furthest level reached) must be at least the movie's level (GetCurrentLevelOfMovie), so
+// a movie of a level not yet beaten cannot be skipped.
+constexpr uint32_t FFullScreenMovieBink_IsMovieSkippableNow = 0x022E4DCC;
+// A movie played while a level loads (its story intro) is marked skippable once loading is done only if this says so: it
+// looks the movie up in the list of movies of levels already beaten.
+constexpr uint32_t FFullScreenMovieBink_IsMovieSkippableAfterLoading = 0x02319060;
 constexpr uint32_t UGameEngine_Tick = 0x02B03DAC;                // UGameEngine::Tick(float)
 constexpr uint32_t UWwiseAudio_Static_PlayUISound = 0x03ABE4B8;  // static (const FName& name, float)
 constexpr uint32_t FName_FromString = 0x02147A40;                // FName::FName(const char*, EFindName)
@@ -452,6 +460,77 @@ PPC_FUNC(MovieClose)
     hooks::Original(UGFxMoviePlayer_Close)(ctx, base);
 }
 
+// gameplay.skip_cutscenes (default on): every movie can be skipped, beaten or not. The progress the check compares is
+// raised for the call only (the game's other conditions stay), then put back. Story movies (CHnn_...) also get the
+// movie's own skippable flag (+0x74), kept set: it is 0 for a chapter's opening movie (CH10_010, played while the level
+// loads) until the chapter has been beaten, and SkipMovie checks it again (maybe later, from a render command).
+std::string MovieName(uint32_t movie);
+bool IsStoryMovie(const std::string& name);
+
+PPC_FUNC(IsMovieSkippableNow)
+{
+    const uint32_t movie = ctx.r[3].u32;
+    if (!settings::GetBool("gameplay.skip_cutscenes", true) || !movie)
+        return hooks::Original(FFullScreenMovieBink_IsMovieSkippableNow)(ctx, base);
+    const uint32_t saved = guest::Read32(movie + 0x1D8);
+    if (IsStoryMovie(MovieName(movie)))
+        guest::Write32(movie + 0x74, 1);
+    guest::Write32(movie + 0x1D8, 0x7FFF);
+    hooks::Original(FFullScreenMovieBink_IsMovieSkippableNow)(ctx, base);
+    guest::Write32(movie + 0x1D8, saved);
+    // DT_LOG_SKIP (testing): the check's fields and result, when the result changes.
+    static const bool logSkip = getenv("DT_LOG_SKIP") != nullptr;
+    static uint32_t lastResult = ~0u, lastMovie = 0, lastProgress = ~0u;
+    if (logSkip && (ctx.r[3].u32 != lastResult || guest::Read32(movie + 0x28) != lastMovie || saved != lastProgress))
+    {
+        lastResult = ctx.r[3].u32, lastMovie = guest::Read32(movie + 0x28), lastProgress = saved;
+        auto f = [](uint32_t a) { return std::bit_cast<float>(guest::Read32(a)); };
+        dtlog::Important("[skip] frame %llu: \"%s\" skippable %u (progress %d, +74 %u +11C %u +110 %u +114 %.2f +68 %u +F0 %.2f +184 %.2f "
+                         "+F4 %.2f +130 %u)\n", (unsigned long long)cafe::gx2::FrameCount(), MovieName(movie).c_str(), ctx.r[3].u32, int32_t(saved),
+            guest::Read32(movie + 0x74), guest::Read32(movie + 0x11C), guest::Read32(movie + 0x110), f(movie + 0x114),
+            guest::Read32(movie + 0x68), f(movie + 0xF0), f(movie + 0x184), f(movie + 0xF4), guest::Read32(movie + 0x130));
+    }
+}
+
+// The playing movie's name (FFullScreenMovieBink +0x28: TCHAR data, +0x2C: its length), e.g. "CH10_010".
+std::string MovieName(uint32_t movie)
+{
+    const uint32_t data = guest::Read32(movie + 0x28), length = guest::Read32(movie + 0x2C);
+    std::string name;
+    for (uint32_t i = 0; data && i < length && i < 64; i++)
+    {
+        const uint16_t ch = guest::Read16(data + 2 * i);
+        if (!ch)
+            break;
+        name += ch < 128 ? char(ch) : '?';
+    }
+    return name;
+}
+
+// Story movies and briefings (CH00_010, Single_c4_A...): only those are made skippable after loading. The
+// front end's own loading movie must play out (skipping it left the title screen never appearing).
+bool IsStoryMovie(const std::string& name)
+{
+    // CHnn_...: story movies (including the briefings, e.g. CH10_010). Not the Single_... clips that play while a level
+    // loads: told they may be skipped after loading, they waited for a skip they never offer and looped for good.
+    return name.size() >= 4 && (name[0] == 'C' || name[0] == 'c') && (name[1] == 'H' || name[1] == 'h') &&
+           isdigit(uint8_t(name[2])) && isdigit(uint8_t(name[3]));
+}
+
+PPC_FUNC(IsMovieSkippableAfterLoading)
+{
+    const uint32_t movie = ctx.r[3].u32, which = ctx.r[4].u32;
+    hooks::Original(FFullScreenMovieBink_IsMovieSkippableAfterLoading)(ctx, base);
+    const std::string name = movie ? MovieName(movie) : std::string();
+    static const bool logSkip = getenv("DT_LOG_SKIP") != nullptr;
+    static std::string lastName;
+    if (logSkip && name != lastName && (lastName = name, true))
+        dtlog::Important("[skip] frame %llu: after loading \"%s\" (%u): the game says %u\n",
+            (unsigned long long)cafe::gx2::FrameCount(), name.c_str(), which, ctx.r[3].u32);
+    if (settings::GetBool("gameplay.skip_cutscenes", true) && IsStoryMovie(name))
+        ctx.r[3].u32 = 1;
+}
+
 PPC_FUNC(BinkDecodeFrame)
 {
     gLastBinkFrame = cafe::gx2::FrameCount();
@@ -508,6 +587,39 @@ PPC_FUNC(RequestExitHook)
     e.type = SDL_EVENT_QUIT;
     SDL_PushEvent(&e);
     hooks::Original(appRequestExit)(ctx, base);
+}
+
+uint32_t gEngine = 0;  // the UGameEngine (D3Engine), from its Tick
+
+// gameplay.skip_cutscenes: in-engine cutscenes (Matinee) can be skipped, beaten or not. SeqAct_Interp.OnStepInterp (run
+// every step of a playing matinee) lets the player skip (PlayerController.bCanSkipCinematic; the skip input runs
+// CancelMatinee, which sets bDoSkipCinematic) only when bIsSkippable and 0 < IndexForSkipping <=
+// Engine.MatineeIndexForSkipping, the furthest cutscene the save has seen. That value is raised to the matinee's index for
+// the call only, then put back (it is saved with the system settings). Matinees with IndexForSkipping 0 stay as they are.
+void StepInterpEvent(PPCContext& ctx, uint8_t* base)
+{
+    const uint32_t interp = ctx.r[3].u32;
+    static uint32_t engineField = 0;
+    if (!engineField)
+        if (const auto p = ue3::FindProperty(gEngine, "MatineeIndexForSkipping"))
+            engineField = p->address - gEngine;
+    const auto index = ue3::FindProperty(interp, "IndexForSkipping");
+    if (!engineField || !index)
+        return hooks::Original(UObject_ProcessEvent)(ctx, base);
+    const uint32_t field = gEngine + engineField;
+    const int32_t saved = int32_t(guest::Read32(field)), wanted = int32_t(guest::Read32(index->address));
+    static const bool logSkip = getenv("DT_LOG_SKIP") != nullptr;
+    static std::set<uint32_t> logged;
+    if (logSkip && logged.insert(interp).second)
+    {
+        dtlog::Important("[skip] matinee %s: IndexForSkipping %d, bIsSkippable %d, the save's %d\n", ue3::PathName(interp).c_str(),
+            wanted, int(ue3::GetBool(interp, "bIsSkippable").value_or(false)), saved);
+    }
+    if (wanted <= saved)
+        return hooks::Original(UObject_ProcessEvent)(ctx, base);
+    guest::Write32(field, uint32_t(wanted));
+    hooks::Original(UObject_ProcessEvent)(ctx, base);
+    guest::Write32(field, uint32_t(saved));
 }
 
 PPC_FUNC(ProcessEvent)
@@ -597,6 +709,11 @@ PPC_FUNC(ProcessEvent)
             }
         }
     }
+    static uint32_t stepInterp = 0;
+    if (!stepInterp)
+        stepInterp = ue3::FindNameIndex("OnStepInterp");
+    if (name && name == stepInterp && gEngine && settings::GetBool("gameplay.skip_cutscenes", true))
+        return StepInterpEvent(ctx, base);
     if (name && name == gEquipName)
         gConfirmedBits = gXGearBits.load();
     static const bool acceptXGear = getenv("DT_TEST_ACCEPT_XGEAR") != nullptr;  // (testing: no warning)
@@ -2028,11 +2145,23 @@ void PointerTick(uint32_t engine)
     }
     if (modeAt)
     {
-        const uint8_t want = (host::input::ActiveDevice() == host::input::Device::Keyboard || getenv("DT_TEST_POINTER")) ? 1 : 0;
+        // Keyboard mode only outside gameplay: the HUD's DevilsThirdGfxMovieHud.UpdateWeaponChangeUI (left from the PC
+        // build) hides the sub-weapon display, and with it the Enbaku gauge, while the mode is keyboard. In gameplay the
+        // mode is PAD (only that function, the cursor and menu setup read it) and the weapon display is redrawn
+        // (DevilsThirdPlayerController.UpdateEqipWeaponUI) when the mode changes there.
+        const bool gameplay = game_ui::Current() == game_ui::State::Gameplay;
+        const uint8_t want =
+            ((host::input::ActiveDevice() == host::input::Device::Keyboard && !gameplay) || getenv("DT_TEST_POINTER")) ? 1 : 0;
         if (guest::Read8(modeAt) != want)
         {
             guest::Write8(modeAt, want);
-            dtlog::Important("[ui] menus' input mode: %s\n", want ? "keyboard and mouse" : "controller");
+            dtlog::Important("[ui] menus' input mode: %s\n", want ? "keyboard and mouse" : gameplay ? "controller (gameplay)" : "controller");
+            if (gameplay)
+            {
+                const uint32_t world = ue3::Call(engine, "GetCurrentWorldInfo").value_or(0);
+                if (const uint32_t pc = world ? ue3::Call(world, "GetALocalPlayerController").value_or(0) : 0)
+                    ue3::Call(pc, "UpdateEqipWeaponUI");
+            }
         }
     }
     const uint32_t gfx = guest::Read32(GGFxEngine);
@@ -2258,6 +2387,315 @@ void PositionTick(uint32_t engine)
             f(loc->address + 8), int32_t(guest::Read32(rot->address + 4)), int32_t(guest::Read32(rot->address)));
 }
 
+// DT_LOG_SKIP (testing): where D3SystemSettings keeps the in-engine cutscene skip progress, and its value when it changes.
+void SkipProbeTick(uint32_t engine)
+{
+    static const bool logSkip = getenv("DT_LOG_SKIP") != nullptr;
+    if (!logSkip || !engine)
+        return;
+    const uint32_t ss = ue3::Call(engine, "GetSystemSettings").value_or(0);
+    if (!ss)
+        return;
+    static int32_t last = INT32_MIN;
+    const uint32_t field = ue3::FindPropertyField(ss, "MatineeIndexForSkipping");
+    if (!field)
+        return;
+    const uint32_t offset = guest::Read32(field + 0x5C);
+    const int32_t value = int32_t(guest::Read32(ss + offset));
+    if (value != last)
+    {
+        last = value;
+        dtlog::Important("[skip] D3SystemSettings %08X: MatineeIndexForSkipping at +0x%X = %d, ClearChapterMax %d\n", ss, offset,
+            value, int32_t(ue3::Call(ss, "GetClearChapterMax").value_or(~0u)));
+    }
+}
+
+// DT_PROBE_MINIMAP (testing): once, after 200 gameplay ticks, log what a minimap could draw from: the level's pawns
+// (WorldInfo.PawnList: class, location, health, controller) and its navigation points (count and extent).
+void MinimapProbeTick(uint32_t engine)
+{
+    static const bool on = getenv("DT_PROBE_MINIMAP") != nullptr;
+    static int ticks = 0;
+    if (!on || game_ui::Current() != game_ui::State::Gameplay || (++ticks - 200) % 250 != 0 || ticks > 1500)
+        return;
+    const uint32_t world = ue3::Call(engine, "GetCurrentWorldInfo").value_or(0);
+    if (!world)
+        return;
+    auto f = [](uint32_t a) { return std::bit_cast<float>(guest::Read32(a)); };
+    const uint32_t pc = ue3::Call(world, "GetALocalPlayerController").value_or(0);
+    dtlog::Important("[minimap] probe at gameplay tick %d\n", ticks);
+    const uint32_t me = pc ? ue3::GetObject(pc, "Pawn").value_or(0) : 0;
+    int pawns = 0;
+    for (uint32_t pawn = ue3::GetObject(world, "PawnList").value_or(0); pawn && pawns < 400;
+         pawn = ue3::GetObject(pawn, "NextPawn").value_or(0), pawns++)
+    {
+        const auto loc = ue3::FindProperty(pawn, "Location");
+        const auto health = ue3::FindProperty(pawn, "Health");
+        const uint32_t controller = ue3::GetObject(pawn, "Controller").value_or(0);
+        dtlog::Important("[minimap] pawn %s%s at %.0f,%.0f,%.0f health %d controller %s\n", ue3::ClassName(pawn).c_str(),
+            pawn == me ? " (player)" : "", loc ? f(loc->address) : 0.0f, loc ? f(loc->address + 4) : 0.0f,
+            loc ? f(loc->address + 8) : 0.0f, health ? int32_t(guest::Read32(health->address)) : -1,
+            controller ? ue3::ClassName(controller).c_str() : "-");
+    }
+    int navs = 0;
+    float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
+    std::map<std::string, int> navClasses;
+    for (uint32_t nav = ue3::GetObject(world, "NavigationPointList").value_or(0); nav && navs < 100000;
+         nav = ue3::GetObject(nav, "nextNavigationPoint").value_or(0), navs++)
+    {
+        navClasses[ue3::ClassName(nav)]++;
+        if (const auto loc = ue3::FindProperty(nav, "Location"))
+            for (int i = 0; i < 3; i++)
+                lo[i] = std::min(lo[i], f(loc->address + 4 * i)), hi[i] = std::max(hi[i], f(loc->address + 4 * i));
+    }
+    std::string classes;
+    for (auto& [c, n] : navClasses)
+        classes += " " + c + "=" + std::to_string(n);
+    dtlog::Important("[minimap] %d pawns, %d navigation points from %.0f,%.0f,%.0f to %.0f,%.0f,%.0f:%s\n", pawns, navs,
+        lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], classes.c_str());
+
+    // Navigation meshes: each Pylon's NavMeshPtr (UNavigationMeshBase): verts TArray at +0x40 (0x28 bytes each, a local
+    // FVector first), polys at +0xA0 (0x8C each; +0x0C/+0x10 the u16 vert ids), +0x1F0 nonzero: verts in world space,
+    // else LocalToWorld rows at +0x234.
+    for (uint32_t nav = ue3::GetObject(world, "NavigationPointList").value_or(0); nav;
+         nav = ue3::GetObject(nav, "nextNavigationPoint").value_or(0))
+    {
+        if (ue3::ClassName(nav) != "Pylon")
+            continue;
+        const auto ptr = ue3::FindProperty(nav, "NavMeshPtr");
+        const uint32_t mesh = ptr ? guest::Read32(ptr->address) : 0;
+        if (!mesh)
+        {
+            dtlog::Important("[minimap] pylon %s: no mesh\n", ue3::PathName(nav).c_str());
+            continue;
+        }
+        const uint32_t verts = guest::Read32(mesh + 0x40), nVerts = guest::Read32(mesh + 0x44);
+        const uint32_t polys = guest::Read32(mesh + 0xA0), nPolys = guest::Read32(mesh + 0xA4);
+        const bool worldSpace = guest::Read32(mesh + 0x1F0) != 0;
+        float m[16];
+        for (int i = 0; i < 16; i++)
+            m[i] = f(mesh + 0x234 + 4 * i);
+        auto toWorld = [&](uint32_t v, float out[3]) {
+            const float x = f(verts + v * 0x28), y = f(verts + v * 0x28 + 4), z = f(verts + v * 0x28 + 8);
+            for (int i = 0; i < 3; i++)
+                out[i] = worldSpace ? (i == 0 ? x : i == 1 ? y : z) : x * m[i] + y * m[4 + i] + z * m[8 + i] + m[12 + i];
+        };
+        float plo[3] = { 1e30f, 1e30f, 1e30f }, phi[3] = { -1e30f, -1e30f, -1e30f };
+        uint32_t polyVerts = 0, maxPolyVerts = 0;
+        for (uint32_t i = 0; i < nPolys && i < 200000; i++)
+        {
+            const uint32_t poly = polys + i * 0x8C;
+            const uint32_t ids = guest::Read32(poly + 0xC), n = guest::Read32(poly + 0x10);
+            polyVerts += n, maxPolyVerts = std::max(maxPolyVerts, n);
+            for (uint32_t k = 0; k < n && k < 64; k++)
+            {
+                const uint32_t v = guest::Read16(ids + 2 * k);
+                if (v >= nVerts)
+                    continue;
+                float w[3];
+                toWorld(v, w);
+                for (int c = 0; c < 3; c++)
+                    plo[c] = std::min(plo[c], w[c]), phi[c] = std::max(phi[c], w[c]);
+            }
+        }
+        dtlog::Important("[minimap] pylon %s: mesh %s, %u verts, %u polys (%u poly verts, max %u), %s, world box %.0f,%.0f,%.0f to "
+                         "%.0f,%.0f,%.0f, +0x98 %u\n", ue3::PathName(nav).c_str(), ue3::ClassName(mesh).c_str(), nVerts, nPolys,
+            polyVerts, maxPolyVerts, worldSpace ? "world space" : "local space", plo[0], plo[1], plo[2], phi[0], phi[1], phi[2],
+            guest::Read32(mesh + 0x98));
+    }
+    // PhysX collision (testing the minimap's geometry source): scenes by index, actors (NpScene +0x280..+0x284),
+    // shapes (NpActor::getShapes/getNbShapes), each shape's type through its vtable, triangle-mesh shapes' triangles.
+    {
+        constexpr uint32_t GetNovodexPrimarySceneFromIndex = 0x02FEDE5C, NpActor_getNbShapes = 0x048815E4,
+                           NpActor_getShapes = 0x048815EC, TriangleMeshShape_getTriangle = 0x04863EBC;
+        constexpr uint32_t GetTypeTri = 0x048A1F7C, GetTypeBox = 0x048865A0, GetTypeConvex = 0x04888964;
+        uint32_t bestScene = 0, bestActors = 0;
+        for (uint32_t i = 0; i < 6; i++)
+        {
+            const uint32_t scene = guest::Call(GetNovodexPrimarySceneFromIndex, { i });
+            const uint32_t n = scene ? (guest::Read32(scene + 0x284) - guest::Read32(scene + 0x280)) / 4 : 0;
+            dtlog::Important("[minimap] physx scene %u: %08X, %u actors\n", i, scene, n);
+            if (scene && n > bestActors && n < 200000)
+                bestScene = scene, bestActors = n;
+        }
+        std::map<std::string, int> kinds;
+        uint64_t triangles = 0;
+        uint32_t sampleInner = 0;
+        const uint32_t buf = guest::SystemAlloc(64);
+        for (uint32_t a = 0; a < bestActors; a++)
+        {
+            const uint32_t actor = guest::Read32(guest::Read32(bestScene + 0x280) + 4 * a);
+            const uint32_t nShapes = guest::Call(NpActor_getNbShapes, { actor });
+            const uint32_t shapes = guest::Call(NpActor_getShapes, { actor });
+            for (uint32_t k = 0; k < nShapes && k < 256; k++)
+            {
+                const uint32_t shape = guest::Read32(shapes + 4 * k);
+                // (Green Hills: the vtable pointer is the object's third word; getType at +0xC4, getGlobalPose at +0x8C)
+                const uint32_t vptr = guest::Read32(shape + 8);
+                const uint32_t getType = guest::Read32(vptr + 0xC4);
+                std::string kind = getType == GetTypeTri ? "trimesh" : getType == GetTypeBox ? "box"
+                                 : getType == GetTypeConvex ? "convex" : "other";
+                kinds[kind]++;
+                static int dumped = 0;
+                if (dumped < 4 && kind == "other")
+                {
+                    dumped++;
+                    std::string words;
+                    char w[16];
+                    for (int i = 0; i < 8; i++)
+                        snprintf(w, sizeof(w), " %08X", guest::Read32(shape + 4 * i)), words += w;
+                    words += " | vptr";
+                    for (int i = -8; i < 24; i++)
+                        snprintf(w, sizeof(w), " %08X", guest::Read32(vptr + 4 * i)), words += w;
+                    dtlog::Important("[minimap]   shape %08X:%s\n", shape, words.c_str());
+                }
+                if (kind == "trimesh")
+                {
+                    const uint32_t inner = guest::Read32(shape + 0x18);
+                    const uint32_t tm = inner ? guest::Read32(inner + 0x16C) : 0;
+                    triangles += tm ? guest::Read32(tm + 8) : 0;
+                    if (!sampleInner && tm && guest::Read32(tm + 8))
+                        sampleInner = inner;
+                }
+            }
+        }
+        // Coverage: every shape's world bounds (vtable +0x2C: getWorldBounds(this, NxBounds3&)), those near the player.
+        {
+            const auto ploc = me ? ue3::FindProperty(me, "Location") : std::nullopt;
+            const float px = ploc ? f(ploc->address) : 0, py = ploc ? f(ploc->address + 4) : 0;
+            int near = 0, walls = 0, big = 0;
+            float lo2[3] = { 1e30f, 1e30f, 1e30f }, hi2[3] = { -1e30f, -1e30f, -1e30f };
+            const uint32_t bounds = guest::SystemAlloc(32);
+            for (uint32_t a = 0; a < bestActors; a++)
+            {
+                const uint32_t actor = guest::Read32(guest::Read32(bestScene + 0x280) + 4 * a);
+                const uint32_t nShapes = guest::Call(NpActor_getNbShapes, { actor });
+                const uint32_t shapes = guest::Call(NpActor_getShapes, { actor });
+                for (uint32_t k = 0; k < nShapes && k < 256; k++)
+                {
+                    const uint32_t shape = guest::Read32(shapes + 4 * k);
+                    guest::Call(guest::Read32(guest::Read32(shape + 8) + 0x2C), { shape, bounds });
+                    float b[6];
+                    for (int i = 0; i < 6; i++)
+                        b[i] = f(bounds + 4 * i);
+                    for (int i = 0; i < 3; i++)
+                        lo2[i] = std::min(lo2[i], b[i]), hi2[i] = std::max(hi2[i], b[3 + i]);
+                    const bool isNear = b[3] > px - 4000 && b[0] < px + 4000 && b[4] > py - 4000 && b[1] < py + 4000;
+                    near += isNear;
+                    walls += isNear && b[5] - b[2] > 150 && std::max(b[3] - b[0], b[4] - b[1]) > 300;
+                    if (isNear && big < 6 && std::max(b[3] - b[0], b[4] - b[1]) > 800)
+                    {
+                        big++;
+                        dtlog::Important("[minimap]   big near shape: (%.0f %.0f %.0f)-(%.0f %.0f %.0f) vt %08X\n", b[0], b[1], b[2],
+                            b[3], b[4], b[5], guest::Read32(shape + 8));
+                    }
+                }
+            }
+            guest::SystemFree(bounds);
+            dtlog::Important("[minimap] shapes within 4000 of the player: %d (%d wall-sized); all shapes from (%.0f %.0f %.0f) to "
+                             "(%.0f %.0f %.0f)\n", near, walls, lo2[0], lo2[1], lo2[2], hi2[0], hi2[1], hi2[2]);
+        }
+        std::string list;
+        for (auto& [kk, n] : kinds)
+            list += " " + kk + "=" + std::to_string(n);
+        dtlog::Important("[minimap] physx scene %08X: %u actors, shapes:%s, %llu mesh triangles\n", bestScene, bestActors,
+            list.c_str(), (unsigned long long)triangles);
+        if (sampleInner)
+            for (uint32_t t = 0; t < 3; t++)
+            {
+                guest::Call(TriangleMeshShape_getTriangle, { sampleInner, buf, 0, 0, t, 1, 0 });
+                dtlog::Important("[minimap]   triangle %u: (%.0f %.0f %.0f) (%.0f %.0f %.0f) (%.0f %.0f %.0f)\n", t, f(buf), f(buf + 4),
+                    f(buf + 8), f(buf + 12), f(buf + 16), f(buf + 20), f(buf + 24), f(buf + 28), f(buf + 32));
+            }
+        guest::SystemFree(buf);
+    }
+    // Line traces (the minimap's geometry source): UWorld::SingleLineCheck(this, FCheckResult&, AActor* source,
+    // const FVector& End, const FVector& Start, DWORD flags, const FVector& Extent, ULightComponent*), TRUE when nothing
+    // was hit; FCheckResult (0x4C bytes): Location +0x08, Normal +0x14, Time +0x20.
+    if (me)
+    {
+        constexpr uint32_t SingleLineCheck = 0x02B6E320, FCheckResult_ctor = 0x02B7AD74;
+        constexpr uint32_t TraceWorld = 0x2 | 0x4 | 0x80 | 0x2000;  // movers, level, level geometry, terrain
+        const uint32_t uworld = ue3::OuterOf(ue3::OuterOf(world));
+        dtlog::Important("[minimap] trace world %s (%s)\n", ue3::PathName(uworld).c_str(), ue3::ClassName(uworld).c_str());
+        const auto ploc = ue3::FindProperty(me, "Location");
+        const float px = f(ploc->address), py = f(ploc->address + 4), pz = f(ploc->address + 8);
+        const uint32_t mem = guest::SystemAlloc(0x100);
+        const uint32_t hit = mem, end = mem + 0x60, start = mem + 0x70, extent = mem + 0x80;
+        auto put = [](uint32_t a, float x, float y, float z) {
+            guest::Write32(a, std::bit_cast<uint32_t>(x)), guest::Write32(a + 4, std::bit_cast<uint32_t>(y));
+            guest::Write32(a + 8, std::bit_cast<uint32_t>(z));
+        };
+        put(extent, 0, 0, 0);
+        auto trace = [&](float sx, float sy, float sz, float ex, float ey, float ez) {
+            guest::Call(FCheckResult_ctor, { hit });
+            put(start, sx, sy, sz), put(end, ex, ey, ez);
+            return guest::Call(SingleLineCheck, { uworld, hit, me, end, start, TraceWorld, extent, 0 }) == 0;  // true: hit
+        };
+        const bool down = trace(px, py, pz + 50, px, py, pz - 1000);
+        dtlog::Important("[minimap] down trace from %.0f,%.0f,%.0f: %s at %.0f,%.0f,%.0f normal %.2f,%.2f,%.2f time %.3f\n", px, py,
+            pz, down ? "hit" : "no hit", f(hit + 8), f(hit + 12), f(hit + 16), f(hit + 0x14), f(hit + 0x18), f(hit + 0x1C),
+            f(hit + 0x20));
+        for (int d = 0; d < 8; d++)
+        {
+            const float a = 6.2831853f * d / 8;
+            const bool h = trace(px, py, pz, px + std::cos(a) * 3000, py + std::sin(a) * 3000, pz);
+            dtlog::Important("[minimap]   direction %d: %s at %.0f,%.0f (%.0f away)\n", d, h ? "wall" : "open", f(hit + 8),
+                f(hit + 12), h ? std::hypot(f(hit + 8) - px, f(hit + 12) - py) : 3000.0f);
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        int hits = 0;
+        for (int i = 0; i < 2000; i++)
+            hits += trace(px + (i % 40) * 100 - 2000, py + (i / 40) * 100 - 2500, pz + 200, px + (i % 40) * 100 - 2000,
+                py + (i / 40) * 100 - 2500, pz - 600);
+        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 2000;
+        dtlog::Important("[minimap] 2000 down traces on a grid: %d hit, %.1f us each\n", hits, us);
+        guest::SystemFree(mem);
+    }
+    // The objective marks the HUD shows: pc.myHUD.m_HudMovie.m_hudCanvas.m_canvasObject[k] of class
+    // DevilsThirdGfxMovieHudCanvasObject_Objective, its m_aryObjectSymbol (stObjectiveInfo).
+    const uint32_t hud = pc ? ue3::GetObject(pc, "myHUD").value_or(0) : 0;
+    const uint32_t movie = hud ? ue3::GetObject(hud, "m_HudMovie").value_or(0) : 0;
+    const uint32_t canvas = movie ? ue3::GetObject(movie, "m_hudCanvas").value_or(0) : 0;
+    dtlog::Important("[minimap] hud %s, movie %s, canvas %s, m_canvasObject %u bytes\n", ue3::ClassName(hud).c_str(),
+        ue3::ClassName(movie).c_str(), ue3::ClassName(canvas).c_str(),
+        canvas && ue3::FindProperty(canvas, "m_canvasObject") ? ue3::FindProperty(canvas, "m_canvasObject")->size : 0);
+    if (const auto slots = canvas ? ue3::FindProperty(canvas, "m_canvasObject") : std::nullopt)
+        for (uint32_t k = 0; k < slots->size / 4 + 16 && k < 40; k++)
+        {
+            const uint32_t o = guest::Read32(slots->address + k * 4);
+            if (o)
+                dtlog::Important("[minimap] canvas object %u: %s\n", k, ue3::ClassName(o).c_str());
+            if (!o || ue3::ClassName(o) != "DevilsThirdGfxMovieHudCanvasObject_Objective")
+                continue;
+            const auto ary = ue3::FindProperty(o, "m_aryObjectSymbol");
+            const uint32_t arrayProp = ue3::FindPropertyField(o, "m_aryObjectSymbol");
+            const uint32_t inner = arrayProp ? guest::Read32(arrayProp + 0x70) : 0;  // the StructProperty
+            const uint32_t st = inner ? guest::Read32(inner + 0x70) : 0;             // the ScriptStruct
+            const uint32_t elem = inner ? guest::Read32(inner + 0x4C) : 0;
+            std::map<std::string, uint32_t> offs;
+            for (uint32_t q = st ? guest::Read32(st + 0x4C) : 0; q; q = guest::Read32(q + 0x40))
+            {
+                std::string n = ue3::PathName(q);
+                offs[n.substr(n.find_last_of(".:") + 1)] = guest::Read32(q + 0x5C);
+            }
+            const uint32_t data = ary ? guest::Read32(ary->address) : 0, count = ary ? guest::Read32(ary->address + 4) : 0;
+            dtlog::Important("[minimap] objective canvas object %u: %u marks, element %u bytes, target +0x%X offset +0x%X state "
+                             "+0x%X distance +0x%X\n", k, count, elem, offs["m_targetObject"], offs["m_offset"], offs["m_state"],
+                offs["m_distance"]);
+            for (uint32_t i = 0; i < count && i < 16 && elem; i++)
+            {
+                const uint32_t e = data + i * elem;
+                const uint32_t target = guest::Read32(e + offs["m_targetObject"]);
+                const auto tl = target ? ue3::FindProperty(target, "Location") : std::nullopt;
+                dtlog::Important("[minimap]   mark %u: %s at %.0f,%.0f,%.0f offset %.0f,%.0f,%.0f state %u distance %d\n", i,
+                    target ? ue3::PathName(target).c_str() : "-", tl ? f(tl->address) : 0.0f, tl ? f(tl->address + 4) : 0.0f,
+                    tl ? f(tl->address + 8) : 0.0f, f(e + offs["m_offset"]), f(e + offs["m_offset"] + 4),
+                    f(e + offs["m_offset"] + 8), guest::Read8(e + offs["m_state"]), int32_t(guest::Read32(e + offs["m_distance"])));
+            }
+        }
+}
+
 void ShowGuideTick(uint32_t engine)
 {
     static const bool on = getenv("DT_SHOW_GUIDE") != nullptr;
@@ -2404,6 +2842,10 @@ PPC_FUNC(EngineTick)
         PointerTick(saved.r[3].u32);
         ThrowEscapeTick(saved.r[3].u32);
         PositionTick(saved.r[3].u32);
+        MinimapProbeTick(saved.r[3].u32);
+        gEngine = saved.r[3].u32;
+        SkipProbeTick(saved.r[3].u32);
+        host::minimap::GameTick(saved.r[3].u32);
         TitleTick();
         ctx = saved;
     }
@@ -2578,6 +3020,9 @@ DT_HOOK(UGFxMoviePlayer_Load, MovieLoad, "UGFxMoviePlayer::Load");
 DT_HOOK(UGFxMoviePlayer_Start, MovieStart, "UGFxMoviePlayer::Start");
 DT_HOOK(UGFxMoviePlayer_Close, MovieClose, "UGFxMoviePlayer::Close");
 DT_HOOK(FFullScreenMovieBink_BinkDecodeFrame, BinkDecodeFrame, "FFullScreenMovieBink::BinkDecodeFrame");
+DT_HOOK(FFullScreenMovieBink_IsMovieSkippableNow, IsMovieSkippableNow, "FFullScreenMovieBink::IsMovieSkippableNow");
+DT_HOOK(FFullScreenMovieBink_IsMovieSkippableAfterLoading, IsMovieSkippableAfterLoading,
+    "FFullScreenMovieBink::IsMovieSkippableAfterLoading");
 DT_HOOK(UGameEngine_Tick, EngineTick, "UGameEngine::Tick");
 DT_HOOK(UObject_ProcessEvent, ProcessEvent, "UObject::ProcessEvent");
 DT_HOOK(appDecryptData, DecryptData, "appDecryptData");

@@ -175,12 +175,23 @@ bool Device::Init(SDL_Window* w)
     std::vector<VkPhysicalDevice> devices(n);
     vkEnumeratePhysicalDevices(instance, &n, devices.data());
     int bestScore = -1;
+    // graphics.gpu (setting): part of a GPU's name, case ignored, to use that one (a PC with two GPUs; testing on the
+    // other vendor's). Empty: the discrete GPU first.
+    std::string wanted = settings::Get("graphics.gpu", "");
+    for (char& c : wanted)
+        c = char(tolower(uint8_t(c)));
     for (VkPhysicalDevice pd : devices)
     {
         VkPhysicalDeviceProperties p;
         vkGetPhysicalDeviceProperties(pd, &p);
+        dtlog::Important("[dt-port] Vulkan device: %s (API %u.%u.%u)\n", p.deviceName, VK_API_VERSION_MAJOR(p.apiVersion),
+            VK_API_VERSION_MINOR(p.apiVersion), VK_API_VERSION_PATCH(p.apiVersion));
         if (p.apiVersion < VK_API_VERSION_1_3)
             continue;
+        std::string name = p.deviceName;
+        for (char& c : name)
+            c = char(tolower(uint8_t(c)));
+        const bool named = !wanted.empty() && name.find(wanted) != std::string::npos;
         uint32_t qn = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(pd, &qn, nullptr);
         std::vector<VkQueueFamilyProperties> qs(qn);
@@ -191,9 +202,9 @@ bool Device::Init(SDL_Window* w)
             vkGetPhysicalDeviceSurfaceSupportKHR(pd, q, surface, &present);
             if (!(qs[q].queueFlags & VK_QUEUE_GRAPHICS_BIT) || !present)
                 continue;
-            const int score = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3
+            const int score = (named ? 10 : 0) + (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3
                 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU        ? 2
-                                                                                : 1;
+                                                                                : 1);
             if (score > bestScore)
             {
                 bestScore = score;

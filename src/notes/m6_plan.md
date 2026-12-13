@@ -139,7 +139,7 @@ speed (on top of the game's sensitivity), stick dead zone, rebinding (stage 5), 
    movies (`BinkDecodeFrame` in the last 10 frames), loading or any other game menu or prompt (an open movie that is
    not part of the HUD) it does not open. Not yet seen: in-engine cutscenes (Plus may skip them; none found so far).
    **The game's own options on the PC page (done):** every option of the game's Options menu is on our tabs, through
-   `D3SystemSettings` and the option pages' own apply calls (see BUILDING.md, `game_settings.*`, `ue3.*`); the game's
+   `D3SystemSettings` and the option pages' own apply calls (see CLAUDE.md, `game_settings.*`, `ue3.*`); the game's
    Options entries open our page (a `ProcessEvent` hook on their click handlers), with a row to the original menu.
    Checked: a volume changed on our page shows in the game's own Audio page; brightness previews live; a language change
    reloads to the title in the new language; the title's and the pause menu's Options both open the page.
@@ -176,7 +176,11 @@ speed (on top of the game's sensitivity), stick dead zone, rebinding (stage 5), 
   0.033 * 3 = 0.099 s: the presses must come within about 0.1 s of each other. No other controller check uses such a
   window (throws, dodges and melee strings are states or single buttons).
 
-**Still open:** separate X/Y mouse sensitivity, outer dead zone, response curve, trigger threshold.
+- Fine-tuning (2026-12-12), Controls tab rows, defaults keeping the earlier behaviour: `controls.mouse_sensitivity_y`
+  (Mouse Vertical Speed, a multiple of Mouse Speed, 0.25-2), `controls.outer_dead_zone` (0-0.3: the last part of a
+  stick's travel already counts as full; the range between the dead zones is rescaled to 0..1),
+  `controls.camera_curve` (Camera Stick Response, an exponent 1-3 on the right stick only, so walking speed stays
+  linear), `controls.trigger_threshold` (Trigger Press Point, 0.05-0.95 of a trigger's travel; was a fixed 16000/32767).
 
 ## Stage 6: controller detection and button prompts
 

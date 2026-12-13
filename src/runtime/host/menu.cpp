@@ -11,6 +11,7 @@
 #include "audio.h"
 #include "bindings.h"
 #include "input.h"
+#include "minimap.h"
 #include "prompts.h"
 #include "swf_icons.h"
 #include "window.h"
@@ -387,6 +388,9 @@ std::vector<Page> BuildPages()
     controls.rows.push_back(FloatSlider("Mouse Speed",
         "How fast the mouse turns the camera, on top of the game's own Camera sensitivity.", "controls.mouse_sensitivity",
         1.0f, 0.1f, 5.0f, 0.1f, "%.1f"));
+    controls.rows.push_back(FloatSlider("Mouse Vertical Speed",
+        "Up and down mouse speed, as a multiple of Mouse Speed.", "controls.mouse_sensitivity_y", 1.0f, 0.25f, 2.0f, 0.05f,
+        "%.2fx"));
     controls.rows.push_back(StringChoice("Face Buttons",
         "Xbox-style: the button labelled A does what the Wii U's A does (confirm, interact, skip), B/X/Y by their letters. "
         "Positional: by position, as on the Wii U (east is A). Your bindings apply on top.",
@@ -394,6 +398,14 @@ std::vector<Page> BuildPages()
         { { "auto", "Auto" }, { "xbox", "Xbox-style" }, { "positional", "Positional" } }));
     controls.rows.push_back(FloatSlider("Stick Dead Zone", "How far a stick must move before the game sees it.",
         "controls.dead_zone", 0.15f, 0.0f, 0.5f, 0.01f, "%.2f"));
+    controls.rows.push_back(FloatSlider("Outer Dead Zone",
+        "Counts a stick as fully pushed before the edge. Raise it if a stick never reaches full speed.",
+        "controls.outer_dead_zone", 0.0f, 0.0f, 0.3f, 0.01f, "%.2f"));
+    controls.rows.push_back(FloatSlider("Camera Stick Response",
+        "Higher values give finer aim near the centre; a full push still turns at full speed.", "controls.camera_curve", 1.0f, 1.0f, 3.0f, 0.1f, "%.1f"));
+    controls.rows.push_back(FloatSlider("Trigger Press Point",
+        "How far a trigger must be pulled to count as pressed.", "controls.trigger_threshold", 0.5f, 0.05f, 0.95f, 0.05f,
+        "%.2f"));
     for (size_t i = 0; i < bindings::Targets().size(); i++)
         controls.rows.push_back(BindingRow(i));
     {
@@ -442,6 +454,18 @@ std::vector<Page> BuildPages()
         "gameplay.subtitles", "sharp", { { "sharp", "Sharp" }, { "original", "Original" } }));
     gameplay.rows.push_back(StringChoice("Subtitle Size", "The size of sharp subtitles.", "gameplay.subtitle_size", "100",
         { { "100", "100%" }, { "125", "125%" }, { "150", "150%" }, { "175", "175%" }, { "200", "200%" } }));
+    gameplay.rows.push_back(StringChoice("Skip Cutscenes",
+        "Any Time lets you skip every story movie and in-engine cutscene, even the first time you see it. As Original "
+        "only allows it once a chapter has been beaten.",
+        "gameplay.skip_cutscenes", "true", { { "true", "Any Time" }, { "false", "As Original" } }));
+    gameplay.rows.push_back(StringChoice("Minimap",
+        "A map of the area around you in the top-right corner: the floor, you and your objectives. M turns it on and off.",
+        "gameplay.minimap", "off", { { "off", "Off" }, { "on", "On" } }));
+    gameplay.rows.push_back(StringChoice("Minimap Range", "How far the minimap reaches.", "gameplay.minimap_range", "3000",
+        { { "2000", "Near" }, { "3000", "Medium" }, { "5000", "Far" } }));
+    gameplay.rows.push_back(StringChoice("Minimap Rotation",
+        "Turn with Camera keeps the way you look pointing up; North Up keeps the map still and turns your arrow.",
+        "gameplay.minimap_rotation", "camera", { { "camera", "Turn with Camera" }, { "north", "North Up" } }));
     if (v.valid)
     {
         const bool multi = v.mode == game_settings::Mode::Multiplayer;
@@ -1954,6 +1978,7 @@ void Draw()
     {
         ~CursorLast() { DrawGameCursor(); }
     } cursorLast;
+    minimap::Draw();
     DrawSubtitles();
     DrawSkipGlyph();
     if (WantsOverlay())

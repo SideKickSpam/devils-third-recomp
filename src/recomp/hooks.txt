@@ -16,6 +16,8 @@ Load__15UGFxMoviePlayerFRC7FStringUi
 Start__15UGFxMoviePlayerFUi
 Close__15UGFxMoviePlayerFUi
 BinkDecodeFrame__20FFullScreenMovieBinkFP4BINK
+IsMovieSkippableNow__20FFullScreenMovieBinkFv
+IsMovieSkippableAfterLoading__20FFullScreenMovieBinkFUi
 
 # The engine's text lookup: text that names Wii U buttons is rewritten for the device in use (host/button_text.*).
 Localize__FPCwN31Ui

@@ -97,6 +97,7 @@ Result Translate(const Request& request);
 // costs ~5% GPU time and is not needed.
 void SetZeroRegisters(bool on);
 bool ZeroRegisters();
+bool NanPropagates();  // DT_TEST_NAN_PROPAGATE (testing)
 
 // Stable 64-bit hash of a request (program bytes plus everything that changes the output), for caching.
 uint64_t Hash(const Request& request);

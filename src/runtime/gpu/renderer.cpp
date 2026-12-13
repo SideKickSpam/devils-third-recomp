@@ -50,7 +50,7 @@ namespace
 // GX2 enums
 // ---------------------------------------------------------------------------------------------------------
 constexpr uint32_t InvalidateTexture = 0x02, InvalidateCpu = 0x40;
-constexpr uint32_t ScanTargetTV = 1;
+constexpr uint32_t ScanTargetTV = 1, ScanTargetDRC = 4;
 
 struct FormatInfo
 {
@@ -4391,12 +4391,19 @@ void Init(const std::string& shaderCacheDir)
     if (!GetDevice().Ready())
         return;
     gBaseCacheDir = shaderCacheDir;
-    // Zeroed shader registers everywhere but NVIDIA (DT_ZERO_REGISTERS=0/1 overrides; testing).
+    // Zeroed shader registers everywhere but NVIDIA. graphics.zero_registers (settings.ini only: auto, on, off) and
+    // DT_ZERO_REGISTERS=0/1 (testing) override, so a player can rule it out (issue #2: black surfaces on AMD).
     {
         const char* z = getenv("DT_ZERO_REGISTERS");
-        const bool zero = z ? *z == '1' : Dev().Properties().vendorID != 0x10DE;
+        const std::string setting = settings::Get("graphics.zero_registers", "auto");
+        bool zero = Dev().Properties().vendorID != 0x10DE;
+        if (setting == "on" || setting == "off")
+            zero = setting == "on";
+        if (z)
+            zero = *z == '1';
         shader::SetZeroRegisters(zero);
-        dtlog::Important("[gpu] shader registers %s\n", zero ? "start at zero" : "left undefined (NVIDIA)");
+        dtlog::Important("[gpu] shader registers %s%s\n", zero ? "start at zero" : "left undefined",
+            z ? " (DT_ZERO_REGISTERS)" : setting != "auto" ? " (graphics.zero_registers)" : "");
     }
     gCacheDir = VersionedCacheDir(shaderCacheDir);
     if (!gBaseCacheDir.empty())
@@ -5109,6 +5116,31 @@ void CopyColorBufferToScanBuffer(uint32_t colorBuffer, uint32_t target)
 {
     std::lock_guard lock(gMutex);
     EndPass();  // transfer commands cannot run inside a rendering pass
+    if (target & ScanTargetDRC)
+    {
+        // DT_DRC_SHOTS=<N> (testing): save what the game shows on the GamePad every N frames, as
+        // <screenshot dir>/drc_<frame>.png, and log the buffer's size and format once.
+        static const uint64_t every = getenv("DT_DRC_SHOTS") ? std::max(1ull, strtoull(getenv("DT_DRC_SHOTS"), nullptr, 10)) : 0;
+        if (every)
+        {
+            const ColorBuffer cb = ReadColorBuffer(colorBuffer);
+            static bool logged = false;
+            if (!std::exchange(logged, true))
+                dtlog::Important("[gpu] GamePad screen: %ux%u, format 0x%X, at frame %llu\n", cb.surface.width,
+                    cb.surface.height, cb.surface.format, (unsigned long long)Dev().FrameIndex());
+            static uint64_t lastShot = ~0ull;
+            const uint64_t frame = Dev().FrameIndex();
+            if (frame % every == 0 && frame != lastShot)
+                if (GpuSurface* gs = GetSurface(cb.surface, false, 1.0f, true))
+                {
+                    lastShot = frame;
+                    Upload(*gs, cb.surface);
+                    char name[64];
+                    snprintf(name, sizeof(name), "/drc_%05llu.png", (unsigned long long)frame);
+                    CaptureTarget({ gs, std::min(cb.viewMip, gs->levels - 1), 0 }, gShotDir + name);
+                }
+        }
+    }
     if (!(target & ScanTargetTV))
     {
         ReportOnce("the GamePad (DRC) screen is not shown");

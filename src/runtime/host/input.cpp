@@ -121,15 +121,23 @@ bool PadInputDown(SDL_Gamepad* pad, uint32_t input)
     if (bindings::KindOf(input) == bindings::PadButton)
         return SDL_GetGamepadButton(pad, SDL_GamepadButton(bindings::CodeOf(input)));
     if (bindings::KindOf(input) == bindings::PadTrigger)
-        return SDL_GetGamepadAxis(pad, SDL_GamepadAxis(bindings::CodeOf(input))) > 16000;
+    {
+        // controls.trigger_threshold: how far a trigger must be pulled to count as pressed (0.05-0.95 of its travel).
+        const float threshold = std::clamp(settings::GetFloat("controls.trigger_threshold", 0.5f), 0.05f, 0.95f);
+        return SDL_GetGamepadAxis(pad, SDL_GamepadAxis(bindings::CodeOf(input))) > int(threshold * 32767.0f);
+    }
     return false;
 }
 
-float Axis(SDL_Gamepad* pad, SDL_GamepadAxis axis, bool invert, float deadZone)
+// One stick axis: the inner dead zone (controls.dead_zone) and the outer one (controls.outer_dead_zone: the last part of
+// the travel already counts as full, for sticks that never quite reach the edge), the range between them rescaled to
+// 0..1; then the response curve (an exponent: 1 linear, above 1 finer near the centre, still full at the edge).
+float Axis(SDL_Gamepad* pad, SDL_GamepadAxis axis, bool invert, float deadZone, float outerDeadZone, float curve = 1.0f)
 {
     float v = SDL_GetGamepadAxis(pad, axis) / 32767.0f;
-    // Dead zone (controls.dead_zone), rescaled so the stick still reaches full deflection.
-    v = std::abs(v) < deadZone ? 0 : (v - std::copysign(deadZone, v)) / (1.0f - deadZone);
+    const float span = std::max(0.05f, 1.0f - deadZone - outerDeadZone);
+    const float a = std::clamp((std::abs(v) - deadZone) / span, 0.0f, 1.0f);
+    v = std::copysign(curve == 1.0f ? a : std::pow(a, curve), v);
     return std::clamp(invert ? -v : v, -1.0f, 1.0f);
 }
 
@@ -380,6 +388,8 @@ GamePad Read(uint64_t frame)
     // Mouse right stick: the motion since the last read, scaled so a brisk move tilts fully (controls.mouse_sensitivity:
     // the mouse's speed on top of the game's own camera sensitivity; inverting is the game's camera option).
     const float sensitivity = std::clamp(settings::GetFloat("controls.mouse_sensitivity", 1.0f), 0.1f, 10.0f);
+    // controls.mouse_sensitivity_y: the vertical speed as a multiple of the horizontal one.
+    const float sensitivityY = sensitivity * std::clamp(settings::GetFloat("controls.mouse_sensitivity_y", 1.0f), 0.1f, 4.0f);
     if (const char* t = getenv("DT_TEST_MOUSE"); t && bindings::InGameplay())
         gMouseX += float(atof(t));  // testing: a steady sideways motion, pixels per frame
     if (bindings::InGameplay())
@@ -394,7 +404,7 @@ GamePad Read(uint64_t frame)
         lastRead = nowRead;
         const float fps = 1.0f / dt;
         const float rateX = gMouseX * MouseUnitsPerPixel * sensitivity * fps;   // units per second
-        const float rateY = -gMouseY * MouseUnitsPerPixel * sensitivity * fps;
+        const float rateY = -gMouseY * MouseUnitsPerPixel * sensitivityY * fps;
         static float carryX = 0, carryY = 0;
         p.rightX = StickForTurnRate(rateX / MouseLookBoost, carryX);
         p.rightY = StickForTurnRate(rateY / MouseLookBoost * (240.0f / 200.0f), carryY);  // LookUpScale 200, LookRightScale 240
@@ -402,7 +412,7 @@ GamePad Read(uint64_t frame)
     else
     {
         p.rightX = std::clamp(gMouseX * sensitivity / MousePixelsForFullTilt, -1.0f, 1.0f);
-        p.rightY = std::clamp(-gMouseY * sensitivity / MousePixelsForFullTilt, -1.0f, 1.0f);
+        p.rightY = std::clamp(-gMouseY * sensitivityY / MousePixelsForFullTilt, -1.0f, 1.0f);
     }
     // DT_TEST_STICK=<x> (environment, testing): hold the right stick at x (may exceed 1) in gameplay; "sweep" steps
     // through 0.05 .. 1.0, 3 s each (TestStickValue).
@@ -410,14 +420,17 @@ GamePad Read(uint64_t frame)
         p.rightX = TestStickValue();
     gMouseX = gMouseY = 0;
     const float deadZone = std::clamp(settings::GetFloat("controls.dead_zone", 0.15f), 0.0f, 0.6f);
+    const float outerDeadZone = std::clamp(settings::GetFloat("controls.outer_dead_zone", 0.0f), 0.0f, 0.3f);
+    // controls.camera_curve: the right (camera) stick's response; the left stick stays linear (walking speed).
+    const float cameraCurve = std::clamp(settings::GetFloat("controls.camera_curve", 1.0f), 1.0f, 3.0f);
     for (auto& [id, pad] : gPads)
     {
         if (SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_GUIDE))
             padButtons |= VpadHome;
-        p.leftX += Axis(pad, SDL_GAMEPAD_AXIS_LEFTX, false, deadZone);
-        p.leftY += Axis(pad, SDL_GAMEPAD_AXIS_LEFTY, true, deadZone);
-        p.rightX += Axis(pad, SDL_GAMEPAD_AXIS_RIGHTX, false, deadZone);
-        p.rightY += Axis(pad, SDL_GAMEPAD_AXIS_RIGHTY, true, deadZone);
+        p.leftX += Axis(pad, SDL_GAMEPAD_AXIS_LEFTX, false, deadZone, outerDeadZone);
+        p.leftY += Axis(pad, SDL_GAMEPAD_AXIS_LEFTY, true, deadZone, outerDeadZone);
+        p.rightX += Axis(pad, SDL_GAMEPAD_AXIS_RIGHTX, false, deadZone, outerDeadZone, cameraCurve);
+        p.rightY += Axis(pad, SDL_GAMEPAD_AXIS_RIGHTY, true, deadZone, outerDeadZone, cameraCurve);
     }
     p.buttons |= padButtons & ~VpadHome;  // the Guide button opens the settings menu instead
     uint32_t scripted = 0;
@@ -626,8 +639,8 @@ MenuPad ReadMenuPad()
         m.right |= SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
         m.prevPage |= SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
         m.nextPage |= SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
-        m.stickX += Axis(pad, SDL_GAMEPAD_AXIS_LEFTX, false, 0.2f);
-        m.stickY += Axis(pad, SDL_GAMEPAD_AXIS_LEFTY, true, 0.2f);
+        m.stickX += Axis(pad, SDL_GAMEPAD_AXIS_LEFTX, false, 0.2f, 0.0f);
+        m.stickY += Axis(pad, SDL_GAMEPAD_AXIS_LEFTY, true, 0.2f, 0.0f);
     }
     return m;  // (the open/close combo is checked in Read: the game keeps reading the GamePad while the menu is open)
 }

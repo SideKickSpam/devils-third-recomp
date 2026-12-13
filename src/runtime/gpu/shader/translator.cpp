@@ -4,6 +4,7 @@
 #include "spirv.h"
 
 #include <bit>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <optional>
@@ -993,7 +994,7 @@ private:
                 return b.Emit(OpFDiv, tFloat, { b.Emit(OpConvertUToF, tFloat, { value }), b.ConstF(float((uint64_t(1) << bits) - 1)) });
             const uint32_t f = b.Emit(OpFDiv, tFloat,
                 { b.Emit(OpConvertSToF, tFloat, { b.Emit(OpBitcast, tInt, { value }) }), b.ConstF(float((uint64_t(1) << (bits - 1)) - 1)) });
-            return b.Ext(tFloat, GlslFMax, { f, b.ConstF(-1.0f) });
+            return b.Ext(tFloat, GlslNMax, { f, b.ConstF(-1.0f) });
         }
         }
     }
@@ -1292,8 +1293,18 @@ private:
         case 0: return b.Emit(OpFAdd, tFloat, { x, y });                                  // ADD
         case 1: return LegacyMul(x, y);                                                   // MUL
         case 2: return b.Emit(OpFMul, tFloat, { x, y });                                  // MUL_IEEE
-        case 3: case 5: return b.Ext(tFloat, GlslFMax, { x, y });                         // MAX, MAX_DX10
-        case 4: case 6: return b.Ext(tFloat, GlslFMin, { x, y });                         // MIN, MIN_DX10
+        // NaN: SPIR-V's FMax/FMin leave it undefined (NVIDIA returned the other operand, AMD passed the NaN on: black
+        // surfaces and screens on an RX 7800 XT). The hardware's legacy MAX/MIN compare and select (a NaN picks src1);
+        // the DX10 forms return the operand that is not NaN.
+        case 3: case 4: case 5: case 6:
+            if (NanPropagates())  // (testing: AMD's behaviour with FMax/FMin)
+                return b.Emit(OpSelect, tFloat, { b.Emit(OpLogicalOr, tBool, { b.Emit(OpIsNan, tBool, { x }), b.Emit(OpIsNan, tBool, { y }) }),
+                    b.Emit(OpFAdd, tFloat, { x, y }), b.Ext(tFloat, a.inst == 3 || a.inst == 5 ? GlslFMax : GlslFMin, { x, y }) });
+            if (a.inst == 3)
+                return b.Emit(OpSelect, tFloat, { b.Emit(OpFOrdGreaterThanEqual, tBool, { x, y }), x, y });  // MAX
+            if (a.inst == 4)
+                return b.Emit(OpSelect, tFloat, { b.Emit(OpFOrdLessThan, tBool, { x, y }), x, y });  // MIN
+            return b.Ext(tFloat, a.inst == 5 ? GlslNMax : GlslNMin, { x, y });                  // MAX_DX10, MIN_DX10
         case 8: return FloatBool(b.Emit(OpFOrdEqual, tBool, { x, y }), false);            // SETE
         case 9: return FloatBool(b.Emit(OpFOrdGreaterThan, tBool, { x, y }), false);      // SETGT
         case 10: return FloatBool(b.Emit(OpFOrdGreaterThanEqual, tBool, { x, y }), false); // SETGE
@@ -1421,7 +1432,10 @@ private:
             {
                 reduction = sources[slotInst[0]][0];
                 for (int c = 1; c < 4; c++)
-                    reduction = b.Ext(tFloat, GlslFMax, { reduction, sources[slotInst[c]][0] });
+                {
+                    const uint32_t next = sources[slotInst[c]][0];  // (legacy MAX: compare and select)
+                    reduction = b.Emit(OpSelect, tFloat, { b.Emit(OpFOrdGreaterThanEqual, tBool, { reduction, next }), reduction, next });
+                }
             }
             else
             {
@@ -1457,7 +1471,9 @@ private:
             if (!a.op3 && a.omod)
                 r = b.Emit(OpFMul, tFloat, { r, b.ConstF(a.omod == 1 ? 2.0f : a.omod == 2 ? 4.0f : 0.5f) });
             if (a.clamp)
-                r = b.Ext(tFloat, GlslFClamp, { r, b.ConstF(0.0f), b.ConstF(1.0f) });
+                r = NanPropagates() ? b.Emit(OpSelect, tFloat, { b.Emit(OpIsNan, tBool, { r }), r,
+                                          b.Ext(tFloat, GlslFClamp, { r, b.ConstF(0.0f), b.ConstF(1.0f) }) })
+                                    : b.Ext(tFloat, GlslNClamp, { r, b.ConstF(0.0f), b.ConstF(1.0f) });  // (NaN -> 0, as the hardware)
             if (a.slot < 4)
                 newPv[a.slot] = r;
             else
@@ -1522,6 +1538,15 @@ private:
 namespace
 {
 bool gZeroRegisters = false;
+
+// DT_TEST_NAN_PROPAGATE (testing): MAX/MIN and the clamp modifier pass NaN on, as AMD's drivers did with SPIR-V's
+// FMax/FMin/FClamp before these followed the hardware; reproduces the black screens of issue #2 on other GPUs. Use with a
+// separate --shader-cache (the cache does not know about it).
+}
+bool NanPropagates()
+{
+    static const bool on = getenv("DT_TEST_NAN_PROPAGATE") != nullptr;
+    return on;
 }
 void SetZeroRegisters(bool on) { gZeroRegisters = on; }
 bool ZeroRegisters() { return gZeroRegisters; }
