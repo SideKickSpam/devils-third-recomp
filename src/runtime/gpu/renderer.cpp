@@ -1530,6 +1530,7 @@ void Upload(GpuSurface& g, const Surface& described, bool recheck = true, uint32
     if (!sampled)  // (the fingerprint of what is uploaded now, for later checks)
         g.sample = SampleHash(s.image, s.imageSize) ^ SampleHash(g.mipAddr, g.mipSize) * 31;
     g.lastChange = Dev().FrameIndex();
+    g.snapshotOf = ~0ull;  // the image changes below without a GPU write: a snapshot of it is stale
     GpuMarkHere("upload", g.addr, g.width, g.height);
     const auto info = SurfaceFormat(s.format);
     // A render target made at a higher resolution receives CPU data (one level) at the game's size in `upload`,
