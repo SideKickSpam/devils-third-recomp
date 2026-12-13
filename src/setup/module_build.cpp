@@ -380,7 +380,9 @@ bool BuildModule(Dump& dump, const BuildPaths& paths, BuildStatus& status)
         r << "/nologo /DLL /NODEFAULTLIB /NOENTRY /NOIMPLIB /MACHINE:X64 /OUT:" << Quote(Utf8(out)) << "\n";
 #else
         // (as CMake's DT_MODULE_LINK_FLAGS: a shared object with nothing undefined, bound at load)
-        r << "-shared --no-undefined -z defs -z now --gc-sections -o " << Quote(Utf8(out)) << "\n";
+        // --eh-frame-hdr: the clang driver passes it for CMake's link, ld.lld alone does not. Without it the module
+        // has no PT_GNU_EH_FRAME and OSExitThread's exception cannot unwind through the game's frames.
+        r << "-shared --eh-frame-hdr --no-undefined -z defs -z now --gc-sections -o " << Quote(Utf8(out)) << "\n";
 #endif
         for (const Job& j : jobs)
             r << Quote(Utf8(j.object)) << "\n";
