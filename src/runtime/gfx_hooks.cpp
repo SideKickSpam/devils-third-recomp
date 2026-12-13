@@ -595,7 +595,8 @@ uint32_t gEngine = 0;  // the UGameEngine (D3Engine), from its Tick
 // every step of a playing matinee) lets the player skip (PlayerController.bCanSkipCinematic; the skip input runs
 // CancelMatinee, which sets bDoSkipCinematic) only when bIsSkippable and 0 < IndexForSkipping <=
 // Engine.MatineeIndexForSkipping, the furthest cutscene the save has seen. That value is raised to the matinee's index for
-// the call only, then put back (it is saved with the system settings). Matinees with IndexForSkipping 0 stay as they are.
+// the call only, then put back (it is saved with the system settings). Matinees with IndexForSkipping 0 and bIsSkippable
+// get index 1 for the call; those not marked skippable (sky and background loops) stay as they are.
 void StepInterpEvent(PPCContext& ctx, uint8_t* base)
 {
     const uint32_t interp = ctx.r[3].u32;
@@ -615,11 +616,17 @@ void StepInterpEvent(PPCContext& ctx, uint8_t* base)
         dtlog::Important("[skip] matinee %s: IndexForSkipping %d, bIsSkippable %d, the save's %d\n", ue3::PathName(interp).c_str(),
             wanted, int(ue3::GetBool(interp, "bIsSkippable").value_or(false)), saved);
     }
-    if (wanted <= saved)
+    // Marked skippable but without an index (17 of them, oltolm, PR #6): never skippable in the game, index 1 for the call.
+    const bool unindexed = wanted == 0 && ue3::GetBool(interp, "bIsSkippable").value_or(false);
+    if (!unindexed && wanted <= saved)
         return hooks::Original(UObject_ProcessEvent)(ctx, base);
-    guest::Write32(field, uint32_t(wanted));
+    if (unindexed)
+        guest::Write32(index->address, 1);
+    guest::Write32(field, uint32_t(std::max(wanted, std::max(saved, 1))));
     hooks::Original(UObject_ProcessEvent)(ctx, base);
     guest::Write32(field, uint32_t(saved));
+    if (unindexed)
+        guest::Write32(index->address, 0);
 }
 
 PPC_FUNC(ProcessEvent)

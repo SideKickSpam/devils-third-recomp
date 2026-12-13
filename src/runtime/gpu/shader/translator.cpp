@@ -84,7 +84,7 @@ private:
     Builder b;
     bool flow = false;
 
-    uint32_t tFloat = 0, tVec4 = 0, tVec2 = 0, tInt = 0, tUint = 0, tBool = 0;
+    uint32_t tFloat = 0, tVec4 = 0, tVec2 = 0, tInt = 0, tUint = 0, tUVec4 = 0, tBool = 0;
     uint32_t function = 0, gprs = 0, constants = 0;
     // Without relative GPR addressing each register is a variable of its own (gprVars): drivers keep a large
     // function-local array (128 vec4, 2 KB per invocation) in memory, separate variables in registers.
@@ -166,6 +166,7 @@ private:
         tVec2 = b.Vec(tFloat, 2);
         tInt = b.Int();
         tUint = b.Uint();
+        tUVec4 = b.Vec(tUint, 4);
         tBool = b.Bool();
 
         // Constant file: uniform block { vec4 c[ConstantRegisters]; } (from c[256] on: renderer data).
@@ -183,10 +184,10 @@ private:
         b.Label(b.NewId());
         // All function variables must be declared at the top of the entry block.
         if (UsesRelativeGprs())
-            gprs = FunctionVar(b.Array(tVec4, 128), "R");
+            gprs = FunctionVar(b.Array(tUVec4, 128), "R");
         else
             for (uint32_t i = 0; i < 128; i++)
-                gprVars[i] = FunctionVar(tVec4, "R", ZeroRegisters() ? b.ConstVec4(0, 0, 0, 0) : 0);
+                gprVars[i] = FunctionVar(tUVec4, "R", ZeroRegisters() ? b.ConstUVec4(0, 0, 0, 0) : 0);
         if (req.stage == Stage::Pixel && req.debugGpr >= 0)
             debugVar = FunctionVar(tVec4, "debug");
         vAr = FunctionVar(b.Array(tInt, 4), "AR");
@@ -221,7 +222,8 @@ private:
         // Registers start at zero where SetZeroRegisters asks for it (see there).
         if (gprs && ZeroRegisters())
             for (uint32_t i = 0; i < 128; i++)
-                StoreGpr(i, b.ConstVec4(0, 0, 0, 0));
+                b.EmitNoResult(OpStore, { b.Emit(OpAccessChain, b.Pointer(Function, tUVec4), { gprs, b.ConstU(i) }),
+                    b.ConstUVec4(0, 0, 0, 0) });
         b.EmitNoResult(OpStore, { vAl, b.ConstI(0) });
         b.EmitNoResult(OpStore, { vPred, b.ConstBool(false) });
         if (flow)
@@ -331,27 +333,89 @@ private:
     }
 
     // ---- register file ----
+    // The registers are kept as integers and bitcast to float where they are used (oltolm, PR #5): programs keep small
+    // integers in them (a sprite corner index 0-3 for MOVA_INT, integer ALU results), which are denormals as floats,
+    // and a GPU may flush a denormal to zero when it moves a float (AMD's drivers do).
     uint32_t GprPtr(uint32_t gpr, uint32_t chan)
     {
         if (!gprs)
-            return b.Emit(OpAccessChain, b.Pointer(Function, tFloat), { gprVars[gpr], b.ConstU(chan) });
-        return b.Emit(OpAccessChain, b.Pointer(Function, tFloat), { gprs, b.ConstU(gpr), b.ConstU(chan) });
+            return b.Emit(OpAccessChain, b.Pointer(Function, tUint), { gprVars[gpr], b.ConstU(chan) });
+        return b.Emit(OpAccessChain, b.Pointer(Function, tUint), { gprs, b.ConstU(gpr), b.ConstU(chan) });
     }
     uint32_t GprPtrDyn(uint32_t gprIndex, uint32_t chan)
     {
-        return b.Emit(OpAccessChain, b.Pointer(Function, tFloat), { gprs, gprIndex, b.ConstU(chan) });
+        return b.Emit(OpAccessChain, b.Pointer(Function, tUint), { gprs, gprIndex, b.ConstU(chan) });
     }
-    uint32_t LoadGpr(uint32_t gpr, uint32_t chan) { return b.Emit(OpLoad, tFloat, { GprPtr(gpr, chan) }); }
-    void StoreGpr(uint32_t gpr, uint32_t chan, uint32_t value) { b.EmitNoResult(OpStore, { GprPtr(gpr, chan), value }); }
+    uint32_t LoadGprAt(uint32_t ptr) { return b.Emit(OpBitcast, tFloat, { b.Emit(OpLoad, tUint, { ptr }) }); }
+    uint32_t LoadGpr(uint32_t gpr, uint32_t chan) { return LoadGprAt(GprPtr(gpr, chan)); }
+    void StoreGpr(uint32_t gpr, uint32_t chan, uint32_t value)
+    {
+        b.EmitNoResult(OpStore, { GprPtr(gpr, chan), b.Emit(OpBitcast, tUint, { value }) });
+    }
+    // A register chosen at run time (R[n + AR]): a chain of selects over the registers the program writes (as Cemu emits
+    // it), not a dynamic index into the register array: AMD's Windows driver miscompiled that read (oltolm, PR #5: on an
+    // RX 580 it returned the first element for every vertex, so particle sprites had no area; RADV read it correctly).
+    // Programs that also write registers at run time still index the array.
+    bool writtenGprsKnown = false, relativeWrites = false;
+    std::array<bool, 128> writtenGprs{};
+    uint32_t LoadGprIndexed(uint32_t index, uint32_t chan)
+    {
+        if (!writtenGprsKnown)
+        {
+            writtenGprsKnown = true;
+            // What the hardware fills in before the program runs (the prologue, fetched vertex inputs, interpolants).
+            if (req.stage == Stage::Vertex)
+            {
+                writtenGprs[0] = UsesVtx();
+                for (const VertexInput& in : req.vertexInputs)
+                    if (in.gpr < 128)
+                        writtenGprs[in.gpr] = true;
+            }
+            else
+            {
+                for (size_t i = 0; i < req.pixelInputs.size() && i < 128; i++)
+                    writtenGprs[i] = true;
+                if (req.positionGpr >= 0 && req.positionGpr < 128)
+                    writtenGprs[req.positionGpr] = true;
+            }
+            for (const auto& clause : prog.alu)
+                for (const AluGroup& g : clause)
+                    for (const Alu& a : g.insts)
+                        if (a.writeMask && a.dstRel)
+                            relativeWrites = true;
+                        else if (a.writeMask && a.dstGpr < 128)
+                            writtenGprs[a.dstGpr] = true;
+            for (const auto& clause : prog.tex)
+                for (const Tex& x : clause)
+                    if (x.dstRel)
+                        relativeWrites = true;
+                    else if (x.dstGpr < 128)
+                        writtenGprs[x.dstGpr] = true;
+            for (const auto& clause : prog.vtx)
+                for (const Vtx& x : clause)
+                    if (x.dstRel)
+                        relativeWrites = true;
+                    else if (x.dstGpr < 128)
+                        writtenGprs[x.dstGpr] = true;
+        }
+        if (relativeWrites)
+            return LoadGprAt(GprPtrDyn(index, chan));
+        uint32_t v = b.ConstU(0);  // (a register nothing writes reads as zero)
+        for (uint32_t r = 0; r < 128; r++)
+            if (writtenGprs[r])
+                v = b.Emit(OpSelect, tUint, { b.Emit(OpIEqual, tBool, { index, b.ConstI(int32_t(r)) }),
+                                              b.Emit(OpLoad, tUint, { GprPtr(r, chan) }), v });
+        return b.Emit(OpBitcast, tFloat, { v });
+    }
     uint32_t LoadGprVec(uint32_t gpr)
     {
-        const uint32_t ptr = gprs ? b.Emit(OpAccessChain, b.Pointer(Function, tVec4), { gprs, b.ConstU(gpr) }) : gprVars[gpr];
-        return b.Emit(OpLoad, tVec4, { ptr });
+        const uint32_t ptr = gprs ? b.Emit(OpAccessChain, b.Pointer(Function, tUVec4), { gprs, b.ConstU(gpr) }) : gprVars[gpr];
+        return b.Emit(OpBitcast, tVec4, { b.Emit(OpLoad, tUVec4, { ptr }) });
     }
     void StoreGpr(uint32_t gpr, uint32_t vec4)
     {
-        const uint32_t ptr = gprs ? b.Emit(OpAccessChain, b.Pointer(Function, tVec4), { gprs, b.ConstU(gpr) }) : gprVars[gpr];
-        b.EmitNoResult(OpStore, { ptr, vec4 });
+        const uint32_t ptr = gprs ? b.Emit(OpAccessChain, b.Pointer(Function, tUVec4), { gprs, b.ConstU(gpr) }) : gprVars[gpr];
+        b.EmitNoResult(OpStore, { ptr, b.Emit(OpBitcast, tUVec4, { vec4 }) });
     }
     uint32_t ConstantPtr(uint32_t index, uint32_t chan)
     {
@@ -1142,7 +1206,7 @@ private:
             if (s.rel)
             {
                 const uint32_t index = Clamp(b.Emit(OpIAdd, tInt, { b.ConstI(int32_t(s.sel)), IndexRegister(a.indexMode) }), 0, 127);
-                v = b.Emit(OpLoad, tFloat, { GprPtrDyn(index, s.chan) });
+                v = LoadGprIndexed(index, s.chan);
             }
             else
                 v = LoadGpr(s.sel, s.chan);
@@ -1352,8 +1416,10 @@ private:
         case 107: return FromInt(b.Emit(OpConvertFToS, tInt, { x }));                     // FLT_TO_INT
         case 108: return b.Emit(OpConvertSToF, tFloat, { AsInt(x) });                     // INT_TO_FLT
         case 109: return b.Emit(OpConvertUToF, tFloat, { AsUint(x) });                    // UINT_TO_FLT
-        case 110: return b.Ext(tFloat, GlslSin, { x });                                   // SIN
-        case 111: return b.Ext(tFloat, GlslCos, { x });                                   // COS
+        // SIN, COS: the operand is in turns (compilers scale radians by 1/(2 pi) first), as in Cemu and Mesa's r600
+        // driver for R700 and later (oltolm, PR #5).
+        case 110: return b.Ext(tFloat, GlslSin, { b.Emit(OpFMul, tFloat, { x, b.ConstF(6.28318530718f) }) });  // SIN
+        case 111: return b.Ext(tFloat, GlslCos, { b.Emit(OpFMul, tFloat, { x, b.ConstF(6.28318530718f) }) });  // COS
         case 112: return FromInt(b.Emit(OpShiftRightArithmetic, tInt, { AsInt(x), AsInt(y) }));  // ASHR_INT
         case 113: return FromInt(b.Emit(OpShiftRightLogical, tUint, { AsUint(x), AsUint(y) }));  // LSHR_INT
         case 114: return FromInt(b.Emit(OpShiftLeftLogical, tUint, { AsUint(x), AsUint(y) }));   // LSHL_INT
@@ -1510,9 +1576,9 @@ private:
         for (const Write& w : writes)
         {
             const uint32_t ptr = w.gprDyn ? GprPtrDyn(w.gprDyn, w.chan) : GprPtr(w.gpr, w.chan);
-            uint32_t value = w.value;
+            uint32_t value = b.Emit(OpBitcast, tUint, { w.value });
             if (w.predicate)
-                value = b.Emit(OpSelect, tFloat, { w.predicate, value, b.Emit(OpLoad, tFloat, { ptr }) });
+                value = b.Emit(OpSelect, tUint, { w.predicate, value, b.Emit(OpLoad, tUint, { ptr }) });
             b.EmitNoResult(OpStore, { ptr, value });
         }
         for (auto [c, v] : arWrites)

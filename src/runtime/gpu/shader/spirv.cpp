@@ -128,6 +128,12 @@ uint32_t Builder::ConstVec4(float x, float y, float z, float w)
     return Cached({ OpConstantComposite, v4, a, b, c, d }, OpConstantComposite, { v4, a, b, c, d });
 }
 
+uint32_t Builder::ConstUVec4(uint32_t x, uint32_t y, uint32_t z, uint32_t w)
+{
+    const uint32_t v4 = Vec(Uint(), 4), a = ConstU(x), b = ConstU(y), c = ConstU(z), d = ConstU(w);
+    return Cached({ OpConstantComposite, v4, a, b, c, d }, OpConstantComposite, { v4, a, b, c, d });
+}
+
 uint32_t Builder::GlobalVar(StorageClass sc, uint32_t type, const char* name)
 {
     const uint32_t id = NewId();

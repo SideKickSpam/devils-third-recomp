@@ -83,6 +83,7 @@ public:
     uint32_t ConstI(int32_t v);
     uint32_t ConstBool(bool v);
     uint32_t ConstVec4(float x, float y, float z, float w);
+    uint32_t ConstUVec4(uint32_t x, uint32_t y, uint32_t z, uint32_t w);
 
     // ---- globals, decorations, debug names ----
     uint32_t GlobalVar(StorageClass sc, uint32_t type, const char* name = nullptr);
