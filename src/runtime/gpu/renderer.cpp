@@ -371,7 +371,8 @@ struct GpuSurface
     uint64_t lastWrite = 0;  // GPU write serial: the latest-written alias of an address holds its data
     uint64_t lastUse = 0;    // frame index, for evicting aliases
     Image snapshot;         // copy sampled by draws that read a surface they render to
-    uint64_t snapshotOf = ~0ull;  // the lastWrite the snapshot was copied at (still current: no copy needed)
+    uint64_t snapshotOf = ~0ull;  // the lastWrite it counts as current for (lastWrite: no copy needed; ~0: copy again)
+    uint64_t snapshotCopied = ~0ull;  // the lastWrite it was really copied at (snapshotOf runs ahead while draws share it)
     ViewCache snapshotViews;
 };
 
@@ -1529,6 +1530,7 @@ void Upload(GpuSurface& g, const Surface& described, bool recheck = true, uint32
     if (!sampled)  // (the fingerprint of what is uploaded now, for later checks)
         g.sample = SampleHash(s.image, s.imageSize) ^ SampleHash(g.mipAddr, g.mipSize) * 31;
     g.lastChange = Dev().FrameIndex();
+    g.snapshotOf = ~0ull;  // the image changes below without a GPU write: a snapshot of it is stale
     GpuMarkHere("upload", g.addr, g.width, g.height);
     const auto info = SurfaceFormat(s.format);
     // A render target made at a higher resolution receives CPU data (one level) at the game's size in `upload`,
@@ -1742,7 +1744,7 @@ Image& Snapshot(GpuSurface& g)
     // Unchanged since the last copy (draws that test against a depth buffer without writing it, say): reuse it.
     if (g.snapshot.image && g.snapshotOf == g.lastWrite)
         return g.snapshot;
-    g.snapshotOf = g.lastWrite;
+    g.snapshotOf = g.snapshotCopied = g.lastWrite;
     EndPass();
     gStats.snapshots++;
     gStats.snapshotsBySurface[(uint64_t(g.addr) << 32) | (g.isDepth ? 1u : 0u)]++;
@@ -3531,7 +3533,8 @@ void DoDraw(uint32_t mode, uint32_t count, uint32_t indexType, uint32_t indices,
     // A draw that samples the target it blends into (smoke, glass, heat haze: the scene color) reads its snapshot. Its
     // own writes leave that snapshot current, so a run of such effects shares one copy (100-145 full-target copies a
     // frame in heavy fights, each ending the pass: 20 ms of GPU at 1440p). They see the scene as it was before the run,
-    // as the Wii U's texture cache largely did. Any other draw into the target makes the next one copy again.
+    // as the Wii U's texture cache did until the game invalidated it (Invalidate ends the run). Any other draw into the
+    // target makes the next one copy again.
     // DT_EXACT_SNAPSHOTS (environment) copies before every such draw, as before.
     static const bool exactSnapshots = getenv("DT_EXACT_SNAPSHOTS") != nullptr;
     for (uint32_t i = 0; i < colorCount; i++)
@@ -5005,6 +5008,10 @@ void Invalidate(uint32_t mode, uint32_t addr, uint32_t size)
     gSurfaceRanges.ForOverlaps(addr, size, [mode](uint64_t key) {
         gStats.invalidateHits++;
         GpuSurface& g = gSurfaces[key];
+        // Texture reads now see what the draws sharing its snapshot wrote (fog, then heat haze sampling the fogged
+        // scene): the next draw that samples it copies again.
+        if ((mode & InvalidateTexture) && g.snapshotOf != g.snapshotCopied)
+            g.snapshotOf = ~0ull;
         if (g.isDepth)
             return;
         if (!g.gpuOwned)
