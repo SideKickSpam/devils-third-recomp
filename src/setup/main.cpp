@@ -7,6 +7,7 @@
 #include "dump.h"
 #include "install.h"
 #include "module_build.h"
+#include "setup_log.h"
 #include "overlay_font.h"
 
 #include <imgui.h>
@@ -19,6 +20,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <exception>
+#include <stdexcept>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -97,6 +100,37 @@ std::string Minutes(double seconds)
     return "about " + std::to_string(m) + (m == 1 ? " minute" : " minutes");
 }
 
+// One line about a checked copy, for the log and the command line.
+std::string Describe(const Dump& d)
+{
+    char text[256];
+    snprintf(text, sizeof(text), "base %s v%d (%s), update %s v%d, %s%s", d.base.titleId.c_str(), d.base.version,
+        d.base.region.c_str(), d.update.dir.empty() ? "none" : d.update.titleId.c_str(), d.update.version,
+        FormatBytes(d.TotalBytes()).c_str(), d.archive ? ", archive" : ", folder");
+    return text;
+}
+
+// Runs `work`, turning an exception into a failure message (a worker thread's exception would end the program with
+// no message).
+template <typename F> bool Guarded(const char* what, F&& work, std::string& error)
+{
+    try
+    {
+        work();
+        return true;
+    }
+    catch (const std::exception& e)
+    {
+        error = std::string("Unexpected error while ") + what + ": " + e.what();
+    }
+    catch (...)
+    {
+        error = std::string("Unexpected error while ") + what + ".";
+    }
+    log::Line("%s", error.c_str());
+    return false;
+}
+
 // ---- the work, shared by the window and the command line ----
 struct Job
 {
@@ -117,6 +151,7 @@ struct Job
 
     void Fail(const std::string& e)
     {
+        log::Line("failed: %s", e.c_str());
         std::lock_guard lock(mutex);
         error = e;
         phase = 4;
@@ -125,13 +160,23 @@ struct Job
     void Run()
     {
         std::string err;
+        if (!Guarded("installing", [&] { Steps(); }, err))
+            Fail(err);
+    }
+
+    void Steps()
+    {
+        std::string err;
+        log::Line("game directory: %s (%s)", Utf8(gameDir).c_str(), extract ? "extracting" : "in place");
         if (extract)
         {
             phase = 0;
             phaseStart = Clock::now();
             extractTotal = dump.TotalBytes();
+            log::Line("extracting %s", FormatBytes(extractTotal).c_str());
             if (!Extract(dump, gameDir, [&](uint64_t done, uint64_t) { extracted = done; return !cancel.load(); }, err))
                 return Fail(err);
+            log::Line("extracted in %.1f s", std::chrono::duration<double>(Clock::now() - phaseStart).count());
             // Build from the extracted copy (the archive is no longer needed).
             Dump copy;
             if (!Inspect(gameDir, copy, err))
@@ -140,16 +185,21 @@ struct Job
         }
         phase = 1;
         phaseStart = Clock::now();
+        log::Line("building the game module into %s", Utf8(paths.data).c_str());
         if (!BuildModule(dump, paths, build))
         {
             std::lock_guard lock(build.mutex);
             return Fail(build.error);
         }
+        log::Line("built in %.1f s", std::chrono::duration<double>(Clock::now() - phaseStart).count());
         phase = 2;
+        if (save)
+            log::Line("importing the save from %s", Utf8(save->user).c_str());
         if (save && !ImportSave(*save, err))
-            warning = err;
+            warning = err, log::Line("save import: %s", err.c_str());
         if (!WriteInstallIni(paths.data, gameDir, err))
             return Fail(err);
+        log::Line("done");
         phase = 3;
     }
 };
@@ -161,13 +211,16 @@ int CommandLine(int argc, char** argv)
         return fprintf(stderr, "usage: DevilsThirdSetup [--check PATH | --install PATH [--extract-to DIR]]\n"), 2;
     Job job;
     std::string error;
-    if (!Inspect(fs::u8path(argv[2]), job.dump, error))
-        return printf("not supported: %s\n", error.c_str()), 1;
+    log::Line("%s %s", mode.c_str(), argv[2]);
+    bool ok = false;
+    if (!Guarded("checking", [&] { ok = Inspect(fs::u8path(argv[2]), job.dump, error); }, error) || !ok)
+        return log::Line("not supported: %s", error.c_str()), printf("not supported: %s\n", error.c_str()), 1;
+    log::Line("ok: %s", Describe(job.dump).c_str());
     printf("ok: base %s v%d (%s), update %s v%d, %s\n", job.dump.base.titleId.c_str(), job.dump.base.version,
         job.dump.base.region.c_str(), job.dump.update.dir.empty() ? "none" : job.dump.update.titleId.c_str(),
         job.dump.update.version, FormatBytes(job.dump.TotalBytes()).c_str());
     for (const std::string& w : job.dump.warnings)
-        printf("warning: %s\n", w.c_str());
+        printf("warning: %s\n", w.c_str()), log::Line("warning: %s", w.c_str());
     if (mode == "--check")
         return 0;
     if (mode == "--extract" && argc >= 4)  // testing: only the extraction
@@ -276,10 +329,24 @@ struct App
         job->paths = DefaultPaths();
         page = Page::Checking;
         checked = false;
+        log::Line("checking %s", Utf8(path).c_str());
         worker = std::thread([this, path] {
             std::string err;
-            checkOk = Inspect(path, job->dump, err) && CheckTools(job->paths, err);
+            bool ok = false;
+            if (Guarded("checking your copy", [&] { ok = Inspect(path, job->dump, err) && CheckTools(job->paths, err); },
+                    err))
+                checkOk = ok;
+            else
+                checkOk = false;
             error = err;
+            if (checkOk)
+            {
+                log::Line("ok: %s", Describe(job->dump).c_str());
+                for (const std::string& w : job->dump.warnings)
+                    log::Line("warning: %s", w.c_str());
+            }
+            else
+                log::Line("not usable: %s", err.c_str());
             checked = true;
         });
     }
@@ -308,6 +375,8 @@ struct App
         job->gameDir = inPlace ? *inPlaceRoot : extractTo;
         if (saveChoice >= 0 && saveChoice < int(saves.size()))
             job->save = saves[size_t(saveChoice)];
+        log::Line("starting: %s, save %s", inPlace ? "game used in place" : "extracting the game",
+            job->save ? job->save->label.c_str() : "unchanged");
         page = Page::Working;
         worker = std::thread([this] { job->Run(); });
     }
@@ -332,6 +401,7 @@ struct App
 
     void Picked(const fs::path& p)
     {
+        log::Line("picked %s%s", Utf8(p).c_str(), pickedForSave ? " (save)" : "");
         if (!pickedForSave)
             return StartCheck(p);
         SaveCandidate c;
@@ -657,10 +727,10 @@ struct App
         if (b >= 0)
         {
             std::string err;
-            if (!auto_)
-                CreateShortcuts(desktop, startMenu, err);
+            if (!auto_ && !CreateShortcuts(desktop, startMenu, err))
+                log::Line("shortcuts: %s", err.c_str());
             if (b == 1 && !auto_)
-                LaunchGame();
+                log::Line("starting the game: %s", LaunchGame() ? "ok" : "failed");
             done = true;
         }
     }
@@ -671,6 +741,11 @@ struct App
         ImGui::PushStyleColor(ImGuiCol_Text, C.bad);
         ImGui::TextWrapped("%s", error.c_str());
         ImGui::PopStyleColor();
+        if (!log::Path().empty())
+        {
+            ImGui::Spacing();
+            ImGui::TextColored(C.dim, "If you report this, please attach %s.", Utf8(log::Path()).c_str());
+        }
         if (job && !job->build.log.empty() && ImGui::TreeNode("Details"))
         {
             ImGui::BeginChild("log", ImVec2(-1, 180 * scale), ImGuiChildFlags_Borders);
@@ -849,20 +924,36 @@ int main(int argc, char** argv)
         freopen("CONOUT$", "w", stderr);
     }
 #endif
+    log::Open(DefaultPaths().data);
+    {
+        std::string args;
+        for (int i = 1; i < argc; i++)
+            args += std::string(" ") + argv[i];
+        log::Line("arguments:%s", args.empty() ? " (none)" : args.c_str());
+    }
+    // Testing: DT_SETUP_TEST_CRASH=access or =throw (an exception no code catches, on another thread).
+    if (const char* crash = getenv("DT_SETUP_TEST_CRASH"))
+    {
+        if (std::string(crash) == "throw")
+            std::thread([] { throw std::runtime_error("test exception"); }).join();
+        *static_cast<volatile int*>(nullptr) = 1;
+    }
     if (argc > 1 && (std::string(argv[1]) == "--check" || std::string(argv[1]) == "--install" ||
                      std::string(argv[1]) == "--extract"))
         return CommandLine(argc, argv);
 
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS))
-        return fprintf(stderr, "SDL_Init: %s\n", SDL_GetError()), 1;
+        return log::Fatal(std::string("Cannot start (SDL_Init): ") + SDL_GetError()), 1;
     App app;
     app.rebuild = argc > 1 && std::string(argv[1]) == "--rebuild";
     app.scale = std::max(1.0f, SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay()));
     app.window = SDL_CreateWindow("Devil's Third - PC setup", int(920 * app.scale), int(640 * app.scale), 0);
     SDL_Renderer* renderer = app.window ? SDL_CreateRenderer(app.window, nullptr) : nullptr;
     if (!renderer)
-        return fprintf(stderr, "window: %s\n", SDL_GetError()), 1;
+        return log::Fatal(std::string("Cannot open the window: ") + SDL_GetError()), 1;
     SDL_SetRenderVSync(renderer, 1);
+    log::Line("window %dx%d, scale %.2f, renderer %s", int(920 * app.scale), int(640 * app.scale), double(app.scale),
+        SDL_GetRendererName(renderer));
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -897,12 +988,14 @@ int main(int argc, char** argv)
             ImGui_ImplSDL3_ProcessEvent(&e);
             if (e.type == SDL_EVENT_QUIT)
             {
+                log::Line("window closed%s", app.job && app.page == Page::Working ? " while working: cancelling" : "");
                 if (app.job)
                     app.job->cancel = app.job->build.cancel = true;
                 app.done = true;
             }
             if (e.type == SDL_EVENT_DROP_FILE && e.drop.data && (app.page == Page::Welcome || app.page == Page::Error))
             {
+                log::Line("dropped %s", e.drop.data);
                 app.pickedForSave = false;
                 app.StartCheck(fs::u8path(e.drop.data));
             }
@@ -934,5 +1027,6 @@ int main(int argc, char** argv)
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(app.window);
     SDL_Quit();
+    log::Line("exit");
     return 0;
 }

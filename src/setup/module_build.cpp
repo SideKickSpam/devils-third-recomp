@@ -1,4 +1,5 @@
 #include "module_build.h"
+#include "setup_log.h"
 
 #include "rpx_decompress.h"
 
@@ -21,6 +22,7 @@ namespace setup
 {
 void BuildStatus::Log(const std::string& line)
 {
+    setup::log::Line("  %s", line.c_str());
     std::lock_guard lock(mutex);
     log.push_back(line);
     if (log.size() > 2000)
@@ -139,6 +141,7 @@ void LogOutput(BuildStatus& status, const std::string& output)
 
 bool Fail(BuildStatus& status, const std::string& error)
 {
+    log::Line("build failed: %s", error.c_str());
     std::lock_guard lock(status.mutex);
     status.error = error;
     status.step = BuildStep::Failed;
