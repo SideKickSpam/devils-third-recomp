@@ -152,8 +152,12 @@ void Dispatch(PPCContext& ctx, uint8_t* base, const ImportImpl* impl, const char
         AddOwn(t->importNs[impl->kind], ns);
         if (gImportTotals)
         {
-            std::atomic_ref<uint64_t>(impl->timedNs).fetch_add(ns, std::memory_order_relaxed);
-            std::atomic_ref<uint64_t>(impl->timedCalls).fetch_add(impl->flushesGpu ? 1 : 16, std::memory_order_relaxed);
+            // (Statistics: plain adds. Locked adds from several threads to the same counters were a third of the
+            // dispatcher's own time under --gpu-stats; a lost count now and then does not matter.)
+            std::atomic_ref<uint64_t> timedNs(impl->timedNs), timedCalls(impl->timedCalls);
+            timedNs.store(timedNs.load(std::memory_order_relaxed) + ns, std::memory_order_relaxed);
+            timedCalls.store(timedCalls.load(std::memory_order_relaxed) + (impl->flushesGpu ? 1 : 16),
+                std::memory_order_relaxed);
         }
         t->importDepth--;
     }

@@ -561,6 +561,12 @@ struct App
         ImGui::TextColored(enough ? C.dim : C.bad, "Space needed: %s (free: %s)%s", FormatBytes(need).c_str(),
             FormatBytes(have).c_str(), enough ? "" : " - not enough space on this drive");
         const int b = Footer({ { "Back", false }, { "Continue", true } });
+        if (b >= 0)
+            log::Line("%s: game %s, %s needed, %s free in %s", b == 0 ? "back" : "continue",
+                inPlace ? "used in place" : "extracted", FormatBytes(need).c_str(), FormatBytes(have).c_str(),
+                Utf8(where).c_str());
+        if (b == 1 && !enough)
+            log::Line("not enough space: Continue does nothing");
         if (b == 0)
             page = Page::Welcome;
         if (b == 1 && enough)
@@ -778,7 +784,11 @@ struct App
     void Frame()
     {
         if (page != shownPage)
+        {
+            static const char* const names[] = { "welcome", "checking", "checked", "saves", "working", "done", "error" };
+            log::Line("page: %s", names[int(page)]);
             shownPage = page, pageSince = Clock::now();
+        }
         if (auto_ && page == Page::Welcome && Clock::now() - pageSince > std::chrono::seconds(2))
             StartCheck(fs::u8path(auto_));
         {
@@ -946,8 +956,25 @@ int main(int argc, char** argv)
         return log::Fatal(std::string("Cannot start (SDL_Init): ") + SDL_GetError()), 1;
     App app;
     app.rebuild = argc > 1 && std::string(argv[1]) == "--rebuild";
-    app.scale = std::max(1.0f, SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay()));
-    app.window = SDL_CreateWindow("Devil's Third - PC setup", int(920 * app.scale), int(640 * app.scale), 0);
+    // The layout is 920x640 at the display's scale, made smaller if that does not fit the screen's usable area (issue
+    // #9: at 250% a 2300x1600 window ran past the bottom of the screen, and with it the Continue button). Resizable too.
+    const SDL_DisplayID display = SDL_GetPrimaryDisplay();
+    float contentScale = SDL_GetDisplayContentScale(display);
+    if (const char* forced = getenv("DT_SETUP_SCALE"))  // testing
+        contentScale = float(atof(forced));
+    app.scale = std::max(1.0f, contentScale);
+    SDL_Rect usable{};
+    if (SDL_GetDisplayUsableBounds(display, &usable) && usable.w > 0 && usable.h > 0)
+    {
+        // (room for the title bar and border: 92% of the usable height)
+        const float fit = std::min(float(usable.w) * 0.95f / 920.0f, float(usable.h) * 0.92f / 640.0f);
+        app.scale = std::max(0.75f, std::min(app.scale, fit));
+    }
+    log::Line("display: usable %dx%d, content scale %.2f", usable.w, usable.h, double(contentScale));
+    app.window = SDL_CreateWindow("Devil's Third - PC setup", int(920 * app.scale), int(640 * app.scale),
+        SDL_WINDOW_RESIZABLE);
+    if (app.window)
+        SDL_SetWindowMinimumSize(app.window, int(700 * app.scale), int(520 * app.scale));
     SDL_Renderer* renderer = app.window ? SDL_CreateRenderer(app.window, nullptr) : nullptr;
     if (!renderer)
         return log::Fatal(std::string("Cannot open the window: ") + SDL_GetError()), 1;

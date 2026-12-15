@@ -3,6 +3,8 @@
 #include "guest.h"
 
 #include <cstring>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ue3
@@ -210,13 +212,53 @@ std::optional<float> CallFloat(uint32_t object, const char* function, std::initi
     return f;
 }
 
+namespace
+{
+// FindField<UProperty> by class and name, remembered: the per-tick hooks look up the same properties every tick, and the
+// game's FindField walks the class chain comparing wide strings (3.5% of the Game Thread in level 2). A class from a
+// level's package can be unloaded and its memory reused, so an entry is used only while the class and the property
+// still carry the names they had (two reads). Per thread: no locking.
+struct FieldEntry
+{
+    uint32_t cls, clsName, field, fieldName;
+    std::string name;
+};
+
+uint32_t FieldOf(uint32_t cls, const char* name)
+{
+    if (!cls)
+        return 0;
+    thread_local std::unordered_multimap<uint64_t, FieldEntry> cache;
+    uint64_t h = 1469598103934665603ull;
+    for (const char* c = name; *c; c++)
+        h = (h ^ uint8_t(*c)) * 1099511628211ull;
+    h ^= uint64_t(cls) << 32 | cls;
+    const auto [first, last] = cache.equal_range(h);
+    for (auto it = first; it != last; ++it)
+    {
+        FieldEntry& e = it->second;
+        if (e.cls != cls || e.name != name)
+            continue;
+        if (guest::Read32(cls + ObjectName) == e.clsName && (!e.field || guest::Read32(e.field + ObjectName) == e.fieldName))
+            return e.field;
+        cache.erase(it);  // the class or property is gone
+        break;
+    }
+    const uint32_t mark = gArenaUsed;
+    const uint32_t p = Guest(FindField_UProperty, { cls, Wide(name) });
+    gArenaUsed = mark;
+    if (cache.size() > 4096)
+        cache.clear();
+    cache.emplace(h, FieldEntry{ cls, guest::Read32(cls + ObjectName), p, p ? guest::Read32(p + ObjectName) : 0, name });
+    return p;
+}
+} // namespace
+
 std::optional<Property> FindProperty(uint32_t object, const char* name)
 {
     if (!object)
         return std::nullopt;
-    const uint32_t mark = gArenaUsed;
-    const uint32_t p = Guest(FindField_UProperty, { guest::Read32(object + ObjectClass), Wide(name) });
-    gArenaUsed = mark;
+    const uint32_t p = FieldOf(guest::Read32(object + ObjectClass), name);
     if (!p)
         return std::nullopt;
     Property out;
@@ -229,12 +271,7 @@ std::optional<Property> FindProperty(uint32_t object, const char* name)
 
 uint32_t FindPropertyField(uint32_t object, const char* name)
 {
-    if (!object)
-        return 0;
-    const uint32_t mark = gArenaUsed;
-    const uint32_t p = Guest(FindField_UProperty, { guest::Read32(object + ObjectClass), Wide(name) });
-    gArenaUsed = mark;
-    return p;
+    return object ? FieldOf(guest::Read32(object + ObjectClass), name) : 0;
 }
 
 uint32_t Realloc(uint32_t pointer, uint32_t size) { return Guest(AppRealloc, { pointer, size, 8 }); }
