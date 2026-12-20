@@ -70,3 +70,6 @@ simulate__7NpSceneFf
 # more likely to succeed per second at higher frame rates).
 execFRand__7UObjectFR6FFramePv
 execRand__7UObjectFR6FFramePv
+
+# The engine's crowd agents: at most one update (avoidance, obstacle checks) per agent per 20 ms (crowd.cpp).
+UpdatePendingVelocity__15AGameCrowdAgentFf

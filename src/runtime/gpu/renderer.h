@@ -113,4 +113,5 @@ void RequestUserScreenshot();
 // Where F12 screenshots go (default src/notes/screenshots, relative: the repository the game runs from).
 void SetUserScreenshotDir(const std::string& dir);
 void SetScreenshots(const std::string& dir, const std::vector<uint64_t>& frames, uint64_t every, bool window);
+int RangeIndexSelfTest();  // --selftest
 } // namespace gpu::renderer

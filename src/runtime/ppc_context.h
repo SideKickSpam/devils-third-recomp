@@ -176,7 +176,11 @@ void ppc_fpscr_changed(PPCContext& ctx);
 #define PPC_FORCEINLINE inline __attribute__((always_inline))
 #define PPC_NOINLINE __attribute__((noinline))
 #endif
-constexpr uint32_t PPCLookupCacheSize = 16384;
+// 65,536 entries (512 KB), indexed by the word address with higher bits folded in: with 16,384 entries indexed by the low
+// address bits alone, call targets 64 KB apart took the same slot and kept evicting each other, and the slow path was
+// 2.5% of the Game Thread and 1.4% of the rendering thread (level 2 profile, 2026-12-18).
+constexpr uint32_t PPCLookupCacheSize = 65536;
+PPC_FORCEINLINE uint32_t ppc_lookup_slot(uint32_t addr) { return ((addr >> 2) ^ (addr >> 18)) & (PPCLookupCacheSize - 1); }
 #if defined(DT_MODULE)
 #define PPC_LOOKUP_CACHE_ENTRY(i) __atomic_load_n(dt_host.lookup_cache + (i), __ATOMIC_ACQUIRE)
 #define ppc_func_list (*dt_host.func_list)
@@ -187,7 +191,7 @@ extern PPCFunc* const* ppc_func_list;
 #endif
 PPC_FORCEINLINE PPCFunc* ppc_lookup_fast(uint32_t addr)
 {
-    const uint64_t e = PPC_LOOKUP_CACHE_ENTRY((addr >> 2) & (PPCLookupCacheSize - 1));
+    const uint64_t e = PPC_LOOKUP_CACHE_ENTRY(ppc_lookup_slot(addr));
     if (uint32_t(e) == addr && addr)
         return ppc_func_list[e >> 32];
     return ppc_lookup(addr);

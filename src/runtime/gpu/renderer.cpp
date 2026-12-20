@@ -32,6 +32,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <atomic>
 #include <ctime>
@@ -40,6 +41,9 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include <utility>
 
 namespace gpu::renderer
@@ -491,6 +495,9 @@ std::map<SamplerState, VkSampler> gSamplers;
 // Surfaces by description (address, size, format...): games reuse render-target memory for other passes with
 // other sizes and formats, so several aliases of one address coexist. gAtAddr lists them per address.
 std::unordered_map<uint64_t, GpuSurface> gSurfaces;
+// Bumped whenever an entry leaves gSurfaces (erased, or taken out to be keyed anew): GetSurface's memo of recent lookups
+// is only trusted within one epoch.
+uint64_t gSurfaceEpoch = 0;
 // Each alias with its surface (map nodes do not move; every removal from gSurfaces also removes it here): looking each
 // key up again cost about 10% of the GPU thread (LatestWritten runs twice per texture per draw).
 struct Alias
@@ -534,25 +541,32 @@ public:
             return;
         }
         for (uint32_t p = start >> PageBits, last = LastPage(start, length); p <= last; p++)
-            pages[p].push_back({ start, length, key });
+        {
+            std::vector<Entry>& b = pages[p];
+            b.insert(std::upper_bound(b.begin(), b.end(), start, [](uint32_t s, const Entry& e) { return s < e.start; }),
+                { start, length, key });
+            longest[p] = std::max(longest[p], length);
+        }
         count++;
     }
     void Remove(uint32_t start, Key key)
     {
-        for (const Entry& e : pages[start >> PageBits])
-            if (e.start == start && e.key == key)
+        std::vector<Entry>& first = pages[start >> PageBits];
+        for (auto it = Lower(first, start); it != first.end() && it->start == start; ++it)
+            if (it->key == key)
             {
-                const Entry found = e;
-                for (uint32_t p = start >> PageBits, last = LastPage(start, found.length); p <= last; p++)
+                const uint32_t length = it->length;
+                for (uint32_t p = start >> PageBits, last = LastPage(start, length); p <= last; p++)
                 {
                     std::vector<Entry>& b = pages[p];
-                    for (size_t i = 0; i < b.size(); i++)
-                        if (b[i].start == start && b[i].key == key && b[i].length == found.length)
+                    for (auto j = Lower(b, start); j != b.end() && j->start == start; ++j)
+                        if (j->key == key && j->length == length)
                         {
-                            b[i] = b.back();
-                            b.pop_back();
+                            b.erase(j);
                             break;
                         }
+                    if (b.empty())
+                        longest[p] = 0;
                 }
                 count--;
                 return;
@@ -568,6 +582,7 @@ public:
     {
         for (std::vector<Entry>& b : pages)
             b.clear();
+        std::fill(longest.begin(), longest.end(), 0u);
         large.clear();
         count = 0;
     }
@@ -580,10 +595,19 @@ public:
         const uint64_t end = uint64_t(addr) + size;
         const uint32_t first = addr >> PageBits, last = size ? uint32_t((end - 1) >> PageBits) : first;
         for (uint32_t p = first; p <= last; p++)
-            for (const Entry& e : pages[p])
-                // (a range on several pages is reported from the first page both it and the query cover)
-                if (e.start < end && uint64_t(e.start) + e.length > addr && std::max(e.start >> PageBits, first) == p)
-                    f(e.key);
+        {
+            // (a range on several pages is reported from the first page both it and the query cover: on the query's
+            // first page every range there that overlaps, on later pages only the ranges that start in them, all of
+            // which overlap: they start past addr and before end)
+            const std::vector<Entry>& b = pages[p];
+            if (b.empty())
+                continue;
+            const uint32_t pageStart = p << PageBits;
+            const uint32_t from = p == first ? (addr > longest[p] ? addr - longest[p] : 0u) : pageStart;
+            for (auto it = Lower(b, from); it != b.end() && it->start < end; ++it)
+                if (p == first ? uint64_t(it->start) + it->length > addr : it->start >= pageStart)
+                    f(it->key);
+        }
         for (const Entry& l : large)
             if (l.start < end && uint64_t(l.start) + l.length > addr)
                 f(l.key);
@@ -592,7 +616,9 @@ public:
 private:
     // Ranges are listed on every 64 KB page they cover, so a lookup reads only the pages of the query: no tree walk.
     // (std::multimaps by size class, ~90,000 buffer ranges in level 2, cost about 1 us of dependent cache misses per
-    // GX2Invalidate, some 570 a frame.) The few ranges over 16 MB are scanned in full.
+    // GX2Invalidate, some 570 a frame.) Each page's list is sorted by start, with its longest range kept, so a query
+    // looks only at ranges that can overlap it (scanning whole lists of small buffers was 70% of Invalidate's time,
+    // 2026-12-18). The few ranges over 16 MB are scanned in full.
     static constexpr uint32_t PageBits = 16, LargeLimit = 16u << 20;
     struct Entry
     {
@@ -600,7 +626,13 @@ private:
         Key key;
     };
     static uint32_t LastPage(uint32_t start, uint32_t length) { return uint32_t((uint64_t(start) + length - 1) >> PageBits); }
+    template <typename V>
+    static auto Lower(V& b, uint32_t start)
+    {
+        return std::lower_bound(b.begin(), b.end(), start, [](const Entry& e, uint32_t s) { return e.start < s; });
+    }
     std::vector<std::vector<Entry>> pages = std::vector<std::vector<Entry>>(size_t(1) << (32 - PageBits));
+    std::vector<uint32_t> longest = std::vector<uint32_t>(size_t(1) << (32 - PageBits), 0u);  // per page (an upper bound)
     std::vector<Entry> large;
     size_t count = 0;
 };
@@ -1171,6 +1203,7 @@ void RetireSurface(uint64_t key)
             r.views.push_back(v);
     gRetired.push_back(std::move(r));
     gSurfaces.erase(it);
+    gSurfaceEpoch++;
 }
 
 // Destroy retired images once the frames that could use them have finished (two frames in flight).
@@ -1376,8 +1409,25 @@ GpuSurface* GetSurface(const Surface& s, bool asDepth, float scale = 1.0f, bool 
     const uint32_t fullChain = std::bit_width(std::max({ width, height, is3D ? depth : 1u }));
     const uint32_t levels = std::clamp(s.mipLevels, 1u, std::min(14u, fullChain));
     const uint64_t key = SurfaceKey(s.image, width, height, depth, levels, format, is3D, s.dim == surface::DimCube);
-    auto [it, created] = gSurfaces.try_emplace(key);
-    GpuSurface& g = it->second;
+    // The surfaces found recently (a draw's targets and textures rarely change from one draw to the next): the map lookup was 2.6% of
+    // the GPU thread in level 2, a hash and a chain of cache misses through large nodes.
+    struct Memo
+    {
+        uint64_t key = 0, epoch = ~0ull;
+        GpuSurface* g = nullptr;
+    };
+    // (direct-mapped by key: a draw's attachments and every texture it samples each keep their slot)
+    thread_local Memo memo[256];
+    Memo& slot = memo[(key ^ key >> 29) & 255];
+    GpuSurface* found = slot.key == key && slot.epoch == gSurfaceEpoch ? slot.g : nullptr;
+    bool created = false;
+    if (!found)
+    {
+        auto [it, fresh] = gSurfaces.try_emplace(key);
+        found = &it->second, created = fresh;
+        slot = { key, gSurfaceEpoch, found };
+    }
+    GpuSurface& g = *found;
     if (created)
     {
         std::vector<Alias>& aliases = gAtAddr[s.image];
@@ -2533,6 +2583,7 @@ void LoopConstants(uint32_t count, uint32_t vars, std::array<uint32_t, 32>& out)
 // host-visible GPU memory. Buffers that keep changing (UE3's dynamic vertex rings) are marked dynamic and go
 // through the per-draw upload instead.
 // ---------------------------------------------------------------------------------------------------------
+struct CachedBuffer;
 struct CacheBlock
 {
     VkBuffer buffer = VK_NULL_HANDLE;  // null: a freed slot (indices stay valid: entries name their block by index)
@@ -2541,10 +2592,19 @@ struct CacheBlock
     VkDeviceSize size = 0, used = 0;
     VkDeviceSize live = 0;   // bytes of current entries in it (a rebuilt entry's old copy no longer counts)
     uint64_t lastFrame = 0;  // the last frame that drew from or wrote to it
+    // Entries given space in it (some may have moved on since: their `block` says where they are now). Eviction walks
+    // this list; it had walked every cache entry, over 200,000 late in a long session, for each evicted block: 40-56 ms
+    // frames once the cache was full (level 8 session, 2026-12-19).
+    std::vector<CachedBuffer*> entries;
 };
 std::vector<CacheBlock> gCacheBlocks;
 VkDeviceSize gCacheTotal = 0;
-constexpr VkDeviceSize CacheBlockSize = 64ull << 20, CacheLimit = 1536ull << 20;
+constexpr VkDeviceSize CacheBlockSize = 64ull << 20;
+// 1.5 GB; DT_TEST_CACHE_LIMIT_MB (testing) lowers it, so eviction can be exercised in a short run.
+const VkDeviceSize CacheLimit = [] {
+    const char* v = getenv("DT_TEST_CACHE_LIMIT_MB");
+    return v && atoi(v) > 0 ? VkDeviceSize(atoi(v)) << 20 : 1536ull << 20;
+}();
 constexpr uint32_t DynamicAfterChanges = 3;
 
 struct CachedBuffer
@@ -2565,6 +2625,40 @@ std::vector<uint8_t> gScratchBytes;  // conversion buffer in ordinary memory
 // The per-draw path's indices (read, and rebased for upload), reused: a fresh vector per draw grown by push_back was
 // the hottest spot in DoDraw in level 2's heavy areas.
 std::vector<uint32_t> gScratchSource, gScratchIndices;
+
+// Vertex byte swapping in one pass (guest memory -> upload memory). The swaps of a binding's attributes repeat every
+// vertex, so for a stretch of lcm(stride, 16) bytes each byte's source within its 16-byte chunk is worked out once, and
+// the data is moved 16 bytes at a time with one shuffle. That needs every swapped unit (2 or 4 bytes) aligned to its
+// size within the vertex and the stride a multiple of it, so no unit crosses a 16-byte chunk; GX2's layouts are. The
+// particle-heavy fights of level 8 spent 30% of the GPU thread in the old way (copy to scratch, swap each component of
+// each attribute of each vertex, copy out; 2026-12-15 profile). gSwapPlan: the shuffle masks, period bytes.
+std::vector<uint8_t> gSwapPlan;
+
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("ssse3")))
+#endif
+void SwapCopy(uint8_t* dst, const uint8_t* src, size_t bytes, const uint8_t* perm, size_t period)
+{
+    size_t i = 0, phase = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+    for (; i + 16 <= bytes; i += 16)
+    {
+        const __m128i m = _mm_loadu_si128(reinterpret_cast<const __m128i*>(perm + phase));
+        const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_shuffle_epi8(x, m));
+        if ((phase += 16) == period)
+            phase = 0;
+    }
+#endif
+    // The rest byte by byte (bytes whose partner lies past the end stay as they are, as a cut-off unit was never swapped).
+    for (; i < bytes; i++)
+    {
+        const size_t from = (i & ~size_t(15)) + perm[phase + (i & 15)];
+        dst[i] = from < bytes ? src[from] : src[i];
+        if ((i & 15) == 15 && (phase += 16) == period)
+            phase = 0;
+    }
+}
 
 struct CacheSpan
 {
@@ -2625,6 +2719,7 @@ void CacheAssign(CachedBuffer& e, const CacheSpan& span)
         gCacheBlocks[e.block].live -= std::min(gCacheBlocks[e.block].live, e.allocated);
     e.block = span.block, e.allocated = span.size;
     gCacheBlocks[span.block].live += span.size;
+    gCacheBlocks[span.block].entries.push_back(&e);
 }
 
 void CacheTouch(const CachedBuffer& e)
@@ -2668,13 +2763,14 @@ void TrimBufferCache()
         }
         if (pick == ~0u)
             break;
-        for (auto* cache : { &gVertexCache, &gIndexCache })
-            for (auto& [key, e] : *cache)
-                if (e.block == pick)
-                {
-                    gCacheRanges.Remove(e.addr, &e);
-                    e.buffer = VK_NULL_HANDLE, e.block = ~0u, e.allocated = 0, e.dirty = true;
-                }
+        // (an entry may be listed twice if it was rebuilt into the same block; the second sees it already evicted)
+        std::vector<CachedBuffer*> entries = std::move(gCacheBlocks[pick].entries);
+        for (CachedBuffer* e : entries)
+            if (e->block == pick)
+            {
+                gCacheRanges.Remove(e->addr, e);
+                e->buffer = VK_NULL_HANDLE, e->block = ~0u, e->allocated = 0, e->dirty = true;
+            }
         gCacheTotal -= gCacheBlocks[pick].size;
         gEvictedBlocks.push_back({ frame, gCacheBlocks[pick] });
         gCacheBlocks[pick] = {};
@@ -3104,6 +3200,120 @@ void DoDraw(uint32_t mode, uint32_t count, uint32_t indexType, uint32_t indices,
         }
     };
 
+    // The shuffle plan for `binding` (see SwapCopy) in gSwapPlan; 0 when the layout does not allow one, -1 when nothing
+    // needs swapping, else the period.
+    auto buildPlan = [&](uint32_t binding, uint32_t stride) -> int64_t {
+        struct Unit
+        {
+            uint32_t offset, bytes, unit;
+        };
+        Unit units[32];
+        int n = 0;
+        for (const AttribStream& a : fsIt->second)
+        {
+            if (a.buffer != binding)
+                continue;
+            const auto fmt = VertexFormat(a.format);
+            const uint32_t unit = swapUnit(a, fmt);
+            if (!fmt || unit == 1)
+                continue;
+            const uint32_t attribBytes = fmt->componentSize * fmt->components;
+            bool overlaps = false;
+            for (int k = 0; k < n; k++)
+                overlaps |= a.offset < units[k].offset + units[k].bytes && units[k].offset < a.offset + attribBytes;
+            if (overlaps)
+                continue;  // (as swapVertices: swapped once; it reports differing layouts)
+            if (!stride || n == 32 || unit > 4 || a.offset % unit || stride % unit || a.offset + attribBytes > stride)
+                return 0;
+            units[n++] = { a.offset, attribBytes, unit };
+        }
+        if (!n)
+            return -1;
+        const size_t period = std::lcm<size_t>(stride, 16);
+        if (period > 4096)
+            return 0;
+        gSwapPlan.resize(period);
+        for (size_t i = 0; i < period; i++)
+            gSwapPlan[i] = uint8_t(i & 15);
+        for (size_t v = 0; v * stride < period; v++)
+            for (int k = 0; k < n; k++)
+                for (uint32_t c = 0; c + units[k].unit <= units[k].bytes; c += units[k].unit)
+                {
+                    const size_t at = v * stride + units[k].offset + c;
+                    for (uint32_t b = 0; b < units[k].unit; b++)
+                        gSwapPlan[at + b] = uint8_t((at + units[k].unit - 1 - b) & 15);
+                }
+        return int64_t(period);
+    };
+    // Converted vertex data of `binding` from guest memory at `src` into `dst` (write-only: may be write-combined).
+    static const bool oldSwap = getenv("DT_OLD_VERTEX_SWAP") != nullptr;  // testing: the old way, for comparison
+    auto convertVertices = [&](uint32_t binding, uint32_t stride, uint8_t* dst, const uint8_t* src, uint32_t bytes) {
+        // DT_LOG_CONVERT (testing): the speed of conversions over 4 KB, every 64 MB.
+        static const bool logConvert = getenv("DT_LOG_CONVERT") != nullptr;
+        struct Timed
+        {
+            uint32_t bytes;
+            std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+            ~Timed()
+            {
+                static double seconds = 0;
+                static uint64_t total = 0;
+                seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                if ((total += bytes) >= (64u << 20))
+                {
+                    dtlog::Important("[convert] %.0f MB in %.1f ms: %.2f ms per MB\n", total / 1048576.0, seconds * 1000,
+                        seconds * 1000 / (total / 1048576.0));
+                    seconds = 0, total = 0;
+                }
+            }
+        };
+        std::optional<Timed> timed;
+        if (logConvert && bytes > 4096)
+            timed.emplace(Timed{ bytes });
+        const int64_t plan = oldSwap ? 0 : buildPlan(binding, stride);
+        if (plan < 0)
+            memcpy(dst, src, bytes);
+        else if (plan > 0)
+        {
+            SwapCopy(dst, src, bytes, gSwapPlan.data(), size_t(plan));
+            // DT_CHECK_VERTEX_SWAP (testing): the old way too, compared byte for byte.
+            static const bool check = getenv("DT_CHECK_VERTEX_SWAP") != nullptr;
+            if (check)
+            {
+                static uint64_t checked = 0, bad = 0;
+                gScratchBytes.assign(src, src + bytes);
+                swapVertices(binding, stride, gScratchBytes.data(), stride ? (bytes + stride - 1) / stride : 1,
+                    gScratchBytes.data() + bytes);
+                checked++;
+                if (memcmp(dst, gScratchBytes.data(), bytes) != 0 && bad++ < 20)
+                    dtlog::Important("[vertex swap] MISMATCH: binding %u stride %u bytes %u\n", binding, stride, bytes);
+                if ((checked & 0xFFFF) == 0)
+                    dtlog::Important("[vertex swap] %llu conversions checked, %llu mismatches\n", (unsigned long long)checked,
+                        (unsigned long long)bad);
+            }
+        }
+        else
+        {
+            static const bool check = getenv("DT_CHECK_VERTEX_SWAP") != nullptr;
+            if (check && !oldSwap)
+            {
+                // (testing: each layout that has no shuffle plan, once)
+                static std::set<std::string> seen;
+                std::string layout = "stride " + std::to_string(stride) + ":";
+                for (const AttribStream& a : fsIt->second)
+                    if (a.buffer == binding)
+                        layout += " " + std::to_string(a.offset) + "/" + std::to_string(a.format) + "/" +
+                                  std::to_string(swapUnit(a, VertexFormat(a.format)));
+                if (seen.insert(layout).second)
+                    dtlog::Important("[vertex swap] old path for %s\n", layout.c_str());
+            }
+            gScratchBytes.assign(src, src + bytes);
+            swapVertices(binding, stride, gScratchBytes.data(), stride ? (bytes + stride - 1) / stride : 1,
+                gScratchBytes.data() + bytes);
+            memcpy(dst, gScratchBytes.data(), bytes);
+        }
+    };
+
     // Cached path first: every binding a static buffer converted once.
     SmallMap<std::pair<VkBuffer, VkDeviceSize>> vertexBinds;
     bool cached = !quads;
@@ -3127,10 +3337,7 @@ void DoDraw(uint32_t mode, uint32_t count, uint32_t indexType, uint32_t indices,
             // Convert in ordinary memory: mapped GPU memory is often write-combined, and reading it back (as an
             // in-place swap would) is very slow.
             const CacheSpan span = CacheAlloc(ab.size);
-            gScratchBytes.assign(guest::Ptr(ab.addr), guest::Ptr(ab.addr) + ab.size);
-            swapVertices(binding, stride, gScratchBytes.data(), stride ? (ab.size + stride - 1) / stride : 1,
-                gScratchBytes.data() + ab.size);
-            memcpy(span.ptr, gScratchBytes.data(), ab.size);
+            convertVertices(binding, stride, static_cast<uint8_t*>(span.ptr), guest::Ptr(ab.addr), ab.size);
             if (!e.buffer)
                 gCacheRanges.Add(ab.addr, ab.size, &e);
             CacheAssign(e, span);
@@ -3229,10 +3436,7 @@ void DoDraw(uint32_t mode, uint32_t count, uint32_t indexType, uint32_t indices,
             }
             const uint32_t uploadBytes = uint32_t(std::min<uint64_t>(ab.size - begin, elements * std::max(stride, 1u)));
             auto up = Dev().Allocate(uploadBytes, 16);
-            gScratchBytes.assign(guest::Ptr(ab.addr + uint32_t(begin)), guest::Ptr(ab.addr + uint32_t(begin)) + uploadBytes);
-            swapVertices(binding, stride, gScratchBytes.data(), stride ? (uploadBytes + stride - 1) / stride : 1,
-                gScratchBytes.data() + uploadBytes);
-            memcpy(up.ptr, gScratchBytes.data(), uploadBytes);  // write-only: the ring may be write-combined
+            convertVertices(binding, stride, static_cast<uint8_t*>(up.ptr), guest::Ptr(ab.addr + uint32_t(begin)), uploadBytes);
             gStats.perDrawBytes += uploadBytes;
             vertexBinds[binding] = { up.buffer, up.offset };
         }
@@ -4790,6 +4994,7 @@ void RelocateSurfaces(uint32_t dst, uint32_t src, uint32_t bytes)
             aliases.erase(std::remove(aliases.begin(), aliases.end(), key), aliases.end()), gOwnedGen++;
             SetOwned(g, false);  // (owned again at its new address below)
             moving.push_back(gSurfaces.extract(it++));
+            gSurfaceEpoch++;
         }
         else
             ++it;
@@ -5448,4 +5653,50 @@ void SetScreenshots(const std::string& dir, const std::vector<uint64_t>& frames,
     gShotFrames.insert(frames.begin(), frames.end());
     std::filesystem::create_directories(dir);
 }
+// --selftest: RangeIndex against a brute-force scan, with random ranges (small buffers packed in a page, ranges over
+// several pages, ranges over 16 MB) and random queries. Returns the number of failures.
+int RangeIndexSelfTest()
+{
+    RangeIndex<uint32_t> index;
+    struct R
+    {
+        uint32_t start, length;
+    };
+    std::vector<R> ranges;
+    uint64_t seed = 0x9E3779B97F4A7C15ull;
+    auto rnd = [&](uint32_t n) { seed ^= seed << 13, seed ^= seed >> 7, seed ^= seed << 17; return uint32_t(seed % n); };
+    for (uint32_t i = 0; i < 20000; i++)
+    {
+        const uint32_t kind = rnd(100);
+        const uint32_t length = kind < 70 ? 1 + rnd(4096) : kind < 97 ? 1 + rnd(1u << 20) : (16u << 20) + rnd(1u << 22);
+        const uint32_t start = 0x10000000u + rnd(1u << 26);
+        ranges.push_back({ start, length });
+        index.Add(start, length, i);
+    }
+    // Remove a third, as the caches do.
+    std::vector<bool> live(ranges.size(), true);
+    for (uint32_t i = 0; i < ranges.size(); i += 3)
+        index.Remove(ranges[i].start, i), live[i] = false;
+    int failures = 0;
+    for (uint32_t q = 0; q < 5000; q++)
+    {
+        const uint32_t addr = 0x10000000u + rnd(1u << 26) - (1u << 20);
+        const uint32_t size = rnd(10) < 7 ? rnd(8192) : rnd(1u << 22);
+        std::vector<uint32_t> got, want;
+        index.ForOverlaps(addr, size, [&](uint32_t k) { got.push_back(k); });
+        const uint64_t end = uint64_t(addr) + size;
+        for (uint32_t i = 0; i < ranges.size(); i++)
+            if (live[i] && ranges[i].start < end && uint64_t(ranges[i].start) + ranges[i].length > addr && size)
+                want.push_back(i);
+        if (!size)  // (a zero-size query: the old index reported ranges covering addr's page start; not relied on)
+            continue;
+        std::sort(got.begin(), got.end());
+        if (got != want && failures++ < 5)
+            dtlog::Important("[selftest] RangeIndex: query %08X+%X found %zu ranges, expected %zu\n", addr, size, got.size(),
+                want.size());
+    }
+    dtlog::Important("[selftest] RangeIndex: 5000 queries, %d failures\n", failures);
+    return failures;
+}
 } // namespace gpu::renderer
+

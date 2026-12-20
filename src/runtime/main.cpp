@@ -392,7 +392,7 @@ int main(int argc, char** argv)
     platform::UsePreciseTimers();
     guest::base = platform::ReserveGuestMemory(PPC_MEMORY_SIZE);
     if (guest::base && selfTest)
-        return gpu::surface::SelfTest() ? 1 : 0;
+        return gpu::surface::SelfTest() + gpu::renderer::RangeIndexSelfTest() ? 1 : 0;
     if (!guest::base)
     {
         fprintf(stderr, "error: cannot reserve the 4 GB guest address space\n");

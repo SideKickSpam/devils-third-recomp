@@ -372,7 +372,7 @@ PPCFunc* ppc_lookup(uint32_t addr)
                 number = late->second < MaxListedFunctions ? late->second : ~0u;
             }
             if (number != ~0u)
-                ppc_lookup_cache[(addr >> 2) & (PPCLookupCacheSize - 1)].store(uint64_t(number) << 32 | addr,
+                ppc_lookup_cache[ppc_lookup_slot(addr)].store(uint64_t(number) << 32 | addr,
                     std::memory_order_release);
         }
         return f;

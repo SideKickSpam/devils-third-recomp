@@ -27,6 +27,7 @@
 #include <imgui_internal.h>  // (ImGui::RegisterUserTexture: the map's floor image)
 
 #include <algorithm>
+#include <memory>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -65,11 +66,59 @@ struct Column
     float mapStorey = NAN;  // the storey mapZ was found for: kept while the storey stays (the map only grows)
 };
 
-std::unordered_map<int64_t, Column> gColumns;  // (Game Thread)
-uint32_t gColumnsWorld = 0;                    // the world they belong to
-float gStorey = NAN;                           // the storey's height the map is drawn for (GameTick), per level
+// The surveyed columns, in blocks of 32x32 cells: a pass visits every cell in reach (about 8,000 at the 3,000 range) and
+// is made again whenever the player enters another cell; one std::unordered_map node per cell, scattered in memory, made
+// those lookups 70% of GameTick's own time (cache misses; level 8 profile, 2026-12-14). Neighbouring cells are now
+// neighbours in memory and the last block is remembered. (Game Thread)
+class ColumnStore
+{
+public:
+    static constexpr int Shift = 5, Side = 1 << Shift;
+    Column& Get(int cx, int cy)
+    {
+        Block* b = BlockAt(cx >> Shift, cy >> Shift, true);
+        return b->cells[(cy & (Side - 1)) * Side + (cx & (Side - 1))];
+    }
+    Column* Find(int cx, int cy)
+    {
+        Block* b = BlockAt(cx >> Shift, cy >> Shift, false);
+        return b ? &b->cells[(cy & (Side - 1)) * Side + (cx & (Side - 1))] : nullptr;
+    }
+    void Clear() { blocks_.clear(), last_ = nullptr, lastKey_ = 0; }
+    template <typename F> void ForEach(F&& f)
+    {
+        for (auto& [key, b] : blocks_)
+            for (Column& c : b->cells)
+                f(c);
+    }
 
-int64_t Key(int cx, int cy) { return int64_t(cx) << 32 | uint32_t(cy); }
+private:
+    struct Block
+    {
+        Column cells[Side * Side];
+    };
+    Block* BlockAt(int bx, int by, bool create)
+    {
+        const int64_t key = int64_t(bx) << 32 | uint32_t(by);
+        if (last_ && key == lastKey_)
+            return last_;
+        auto it = blocks_.find(key);
+        if (it == blocks_.end())
+        {
+            if (!create)
+                return nullptr;
+            it = blocks_.emplace(key, std::make_unique<Block>()).first;
+        }
+        last_ = it->second.get(), lastKey_ = key;
+        return last_;
+    }
+    std::unordered_map<int64_t, std::unique_ptr<Block>> blocks_;
+    Block* last_ = nullptr;
+    int64_t lastKey_ = 0;
+};
+ColumnStore gColumns;
+uint32_t gColumnsWorld = 0;  // the world they belong to
+float gStorey = NAN;                           // the storey's height the map is drawn for (GameTick), per level
 
 float F(uint32_t a) { return std::bit_cast<float>(guest::Read32(a)); }
 
@@ -150,8 +199,8 @@ constexpr float StepHeight = 75.0f, StoreyBand = 220.0f;
 
 const Column* ColumnAt(int cx, int cy)
 {
-    const auto it = gColumns.find(Key(cx, cy));
-    return it == gColumns.end() || !it->second.surveyed ? nullptr : &it->second;
+    const Column* c = gColumns.Find(cx, cy);
+    return c && c->surveyed ? c : nullptr;
 }
 
 // The floor of a column nearest `z` within `within`, or NaN.
@@ -343,7 +392,7 @@ void GameTick(uint32_t engine)
     }
     if (world != gColumnsWorld)  // a new level: start a new survey
     {
-        gColumns.clear();
+        gColumns.Clear();
         gColumnsWorld = world;
         gStorey = NAN;
     }
@@ -390,13 +439,14 @@ void GameTick(uint32_t engine)
                          ticks < doneTick + 50;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(600);
     bool outOfTime = settled, worked = false;
+    int visited = 0;
     for (int ring = 0; ring <= reach && !outOfTime; ring++)
         for (int dy = -ring; dy <= ring && !outOfTime; dy++)
             for (int dx = -ring; dx <= ring && !outOfTime; dx++)
             {
                 if (std::max(std::abs(dx), std::abs(dy)) != ring)
                     continue;
-                Column& c = gColumns[Key(pcx + dx, pcy + dy)];
+                Column& c = gColumns.Get(pcx + dx, pcy + dy);
                 const float wx = (float(pcx + dx) + 0.5f) * CellSize, wy = (float(pcy + dy) + 0.5f) * CellSize;
                 const bool stale = !c.surveyed || std::abs(c.around - feet) > StackReach * 0.5f ||
                                    (c.floors == 0 && ticks >= c.retryTick && c.retryTick);
@@ -416,7 +466,9 @@ void GameTick(uint32_t engine)
                     c.wallN = Trace(uworld, pawn, wx, wy, z, wx, wy + CellSize, z).hit;
                     c.wallsKnown = true, c.wallZ = floorZ;
                 }
-                outOfTime = std::chrono::steady_clock::now() > deadline;
+                // (the clock every 32 cells, or after a trace: most cells need nothing)
+                if ((++visited & 31) == 0 || stale)
+                    outOfTime = std::chrono::steady_clock::now() > deadline;
             }
     // Another storey? Only a large connected area counts (a box's top is a few cells).
     // (Only over or under the storey's own floor: walking up a hill or down a slope is the same layer. In level 8's
@@ -479,18 +531,17 @@ void GameTick(uint32_t engine)
         else
             floors = " (not surveyed)";
         size_t surveyed = 0, empty = 0;
-        for (auto& [key, c] : gColumns)
-            surveyed += c.surveyed, empty += c.surveyed && !c.floors;
+        gColumns.ForEach([&](const Column& c) { surveyed += c.surveyed, empty += c.surveyed && !c.floors; });
         dtlog::Important("[minimap] player %.0f,%.0f,%.0f under %.0f storey %.0f; column floors:%s; flood %d cells; %zu columns "
                          "surveyed (%zu empty)\n", px, py, pz, under, storey, floors.c_str(), floodCount, surveyed, empty);
     }
     for (int gy = 0; gy < s.n; gy++)
         for (int gx = 0; gx < s.n; gx++)
         {
-            const auto it = gColumns.find(Key(s.cx0 + gx, s.cy0 + gy));
-            if (it == gColumns.end())
+            Column* found = gColumns.Find(s.cx0 + gx, s.cy0 + gy);
+            if (!found)
                 continue;
-            Column& c = it->second;
+            Column& c = *found;
             const size_t i = size_t(gy) * s.n + gx;
             // Floor reached once on this storey stays on the map: the flood starts from the player, so ground behind a
             // drop or a gap bigger than a step (left after jumping down) had vanished at once, and new ground appeared,
