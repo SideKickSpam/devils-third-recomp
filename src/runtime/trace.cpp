@@ -195,6 +195,8 @@ void InstallCrashHandlers()
     platform::InstallCrashHandler([](const char* what, uintptr_t fault) {
         const uintptr_t b = reinterpret_cast<uintptr_t>(guest::base);
         const char* name = tState ? tState->name.c_str() : "(non-guest thread)";
+        if (const char* stack = platform::CrashNativeStack(); stack && *stack)
+            dtlog::Important("[crash] native stack of thread %s, innermost first:%s\n", name, stack);
         if (b && fault >= b && fault - b < PPC_MEMORY_SIZE)
             Stop(7, "crash: %s at guest address 0x%08X in thread %s", what, uint32_t(fault - b), name);
         Stop(7, "crash: %s at host address 0x%llX in thread %s", what, (unsigned long long)fault, name);

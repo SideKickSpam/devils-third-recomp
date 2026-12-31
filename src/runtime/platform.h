@@ -21,6 +21,9 @@ void StartThread(std::function<void()> fn, size_t stackSize = GuestThreadStackSi
 // illegal instruction, ...). report is expected not to return. Also called once per thread to prepare it.
 using CrashReporter = void (*)(const char* what, uintptr_t faultAddress);
 void InstallCrashHandler(CrashReporter report);
+// The crashing thread's own native stack (Linux: the faulting instruction, then the return addresses, as "module+offset
+// symbol"), filled in by the crash handler before it calls the reporter; empty elsewhere.
+const char* CrashNativeStack();
 void PrepareThreadForCrashes();
 
 // Call quit(reason) on a normal thread when the user interrupts the process: Ctrl+C or SIGTERM (Linux), or a

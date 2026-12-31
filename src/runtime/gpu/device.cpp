@@ -244,6 +244,21 @@ bool Device::Init(SDL_Window* w)
     enabledFeatures.imageCubeArray = supported.imageCubeArray;
     enabledFeatures.fillModeNonSolid = supported.fillModeNonSolid;
     enabledFeatures.occlusionQueryPrecise = supported.occlusionQueryPrecise;
+    // Robust access: reads past the end of a buffer or image return zeros instead of touching memory outside it. The
+    // Wii U tolerates the game's occasional out-of-range fetches; AMD's Linux driver (RADV) faults on them and the GPU
+    // hangs until the kernel resets it (issues #10-#13: 7 s fence waits, then the session froze or crashed, Steam
+    // Machine). DT_NO_ROBUST (testing) leaves them off.
+    static const bool noRobust = getenv("DT_NO_ROBUST") != nullptr;
+    VkPhysicalDeviceVulkan13Features supported13{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+    {
+        VkPhysicalDeviceFeatures2 query{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+        query.pNext = &supported13;
+        vkGetPhysicalDeviceFeatures2(physical, &query);
+    }
+    enabledFeatures.robustBufferAccess = !noRobust && supported.robustBufferAccess;
+    f13.robustImageAccess = !noRobust && supported13.robustImageAccess;
+    dtlog::Important("[gpu] robust access: buffers %s, images %s\n", enabledFeatures.robustBufferAccess ? "on" : "off",
+        f13.robustImageAccess ? "on" : "off");
     features.features = enabledFeatures;
     std::vector<const char*> devExts{ VK_KHR_SWAPCHAIN_EXTENSION_NAME };
     {

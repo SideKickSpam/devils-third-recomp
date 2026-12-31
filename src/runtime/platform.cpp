@@ -18,7 +18,11 @@
 #pragma comment(lib, "winmm.lib")
 #else
 #include <csignal>
+#include <cstdio>
+#include <dlfcn.h>
+#include <execinfo.h>
 #include <pthread.h>
+#include <ucontext.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -115,6 +119,8 @@ void StartThread(std::function<void()> fn, size_t stackSize)
     if (h)
         CloseHandle(reinterpret_cast<HANDLE>(h));
 }
+
+const char* CrashNativeStack() { return ""; }  // (Windows reports walk the stacks themselves)
 
 void InstallCrashHandler(CrashReporter report)
 {
@@ -392,12 +398,48 @@ void StartThread(std::function<void()> fn, size_t stackSize)
     pthread_attr_destroy(&attr);
 }
 
+// The crashing thread's native stack, written by the signal handler (Linux crash reports had none: two crashes in the GPU
+// thread on a Steam Machine, issues #10 and #12, could not be placed).
+char gCrashStack[4096];
+
+const char* CrashNativeStack() { return gCrashStack; }
+
+void FormatCrashStack(void* ucontext)
+{
+    void* frames[40];
+    int n = backtrace(frames, 40);
+    size_t used = 0;
+    auto add = [&](void* addr, const char* tag) {
+        Dl_info di{};
+        int w;
+        if (dladdr(addr, &di) && di.dli_fname)
+        {
+            const char* base = strrchr(di.dli_fname, '/');
+            base = base ? base + 1 : di.dli_fname;
+            w = snprintf(gCrashStack + used, sizeof(gCrashStack) - used, "\n      %s%s+0x%llx%s%s", tag, base,
+                (unsigned long long)(reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(di.dli_fbase)),
+                di.dli_sname ? " " : "", di.dli_sname ? di.dli_sname : "");
+        }
+        else
+            w = snprintf(gCrashStack + used, sizeof(gCrashStack) - used, "\n      %s%p", tag, addr);
+        if (w > 0)
+            used = std::min(sizeof(gCrashStack) - 1, used + size_t(w));
+    };
+#if defined(__x86_64__)
+    if (ucontext)
+        add(reinterpret_cast<void*>(static_cast<ucontext_t*>(ucontext)->uc_mcontext.gregs[REG_RIP]), "at ");
+#endif
+    for (int i = 0; i < n; i++)
+        add(frames[i], "");
+}
+
 void InstallCrashHandler(CrashReporter report)
 {
     gReporter = report;
     struct sigaction sa{};
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-    sa.sa_sigaction = [](int sig, siginfo_t* info, void*) {
+    sa.sa_sigaction = [](int sig, siginfo_t* info, void* uc) {
+        FormatCrashStack(uc);
         if (gReporter)
             gReporter(strsignal(sig), reinterpret_cast<uintptr_t>(info->si_addr));
         _exit(7);
